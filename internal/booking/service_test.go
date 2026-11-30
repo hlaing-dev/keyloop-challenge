@@ -1,0 +1,288 @@
+package booking_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
+	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
+	"github.com/hlaing-dev/keyloop-challenge/internal/seed"
+	"github.com/hlaing-dev/keyloop-challenge/internal/store/memory"
+)
+
+// Monday 7 Dec 2026. London is on GMT, so local time == UTC.
+func mon(h, m int) time.Time { return time.Date(2026, 12, 7, h, m, 0, 0, time.UTC) }
+
+var fixedNow = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+type countingMetrics struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (c *countingMetrics) BookingOutcome(o string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == nil {
+		c.n = map[string]int{}
+	}
+	c.n[o]++
+}
+
+func (c *countingMetrics) get(o string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n[o]
+}
+
+func newService(t *testing.T, store booking.Store) (*booking.Service, *countingMetrics) {
+	t.Helper()
+	m := &countingMetrics{}
+	return booking.New(store, booking.WithClock(func() time.Time { return fixedNow }), booking.WithMetrics(m)), m
+}
+
+func cmd(serviceType uuid.UUID, start time.Time) booking.BookCommand {
+	return booking.BookCommand{
+		DealershipID:  seed.Dealership,
+		CustomerID:    seed.CustomerJane,
+		VehicleID:     seed.VehicleJane,
+		ServiceTypeID: serviceType,
+		Start:         start,
+	}
+}
+
+func mustBook(t *testing.T, svc *booking.Service, c booking.BookCommand) domain.Appointment {
+	t.Helper()
+	a, _, err := svc.Book(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Book: %v", err)
+	}
+	return a
+}
+
+func TestBook_AllocatesQualifiedTechnicianAndBay(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+
+	a := mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+
+	if a.TechnicianID != seed.TechAlice || a.BayID != seed.Bay1 {
+		t.Errorf("got %s/%s, want Alice/Bay 1", a.TechnicianName, a.BayName)
+	}
+	if a.Status != domain.StatusConfirmed {
+		t.Errorf("status = %q", a.Status)
+	}
+	if !a.Slot.End.Equal(mon(11, 0)) {
+		t.Errorf("end = %v, want 11:00 (60 min oil change)", a.Slot.End)
+	}
+}
+
+func TestBook_SecondRequestGetsNextFreeResources(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+
+	b := mustBook(t, svc, cmd(seed.OilChange, mon(10, 30)))
+
+	if b.TechnicianID != seed.TechBen || b.BayID != seed.Bay2 {
+		t.Errorf("got %s/%s, want Ben/Bay 2", b.TechnicianName, b.BayName)
+	}
+}
+
+func TestBook_BayIsTheBottleneck(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0))) // Alice, Bay 1
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0))) // Ben, Bay 2
+
+	// Chloe (ev) is free, but both bays are taken.
+	_, _, err := svc.Book(context.Background(), cmd(seed.EVBatteryCheck, mon(10, 30)))
+	if !errors.Is(err, domain.ErrNoCapacity) {
+		t.Fatalf("err = %v, want ErrNoCapacity", err)
+	}
+}
+
+func TestBook_TechnicianIsTheBottleneck(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0))) // only Alice has tyres
+
+	// Bay 2 is free, but no other tyre-qualified technician exists.
+	_, _, err := svc.Book(context.Background(), cmd(seed.TyreChange, mon(10, 15)))
+	if !errors.Is(err, domain.ErrNoCapacity) {
+		t.Fatalf("err = %v, want ErrNoCapacity", err)
+	}
+}
+
+func TestBook_BackToBackReusesSameResources(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+
+	b := mustBook(t, svc, cmd(seed.OilChange, mon(11, 0)))
+
+	if b.TechnicianID != seed.TechAlice || b.BayID != seed.Bay1 {
+		t.Errorf("got %s/%s, want Alice/Bay 1 again (half-open intervals)", b.TechnicianName, b.BayName)
+	}
+}
+
+func TestBook_ValidationErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		mod  func(*booking.BookCommand)
+		want error
+	}{
+		{"runs past closing", func(c *booking.BookCommand) { c.ServiceTypeID = seed.AnnualService; c.Start = mon(16, 30) }, domain.ErrOutsideOpeningHours},
+		{"before opening", func(c *booking.BookCommand) { c.Start = mon(7, 30) }, domain.ErrOutsideOpeningHours},
+		{"in the past", func(c *booking.BookCommand) { c.Start = fixedNow.Add(-time.Hour) }, domain.ErrStartInPast},
+		{"vehicle of another customer", func(c *booking.BookCommand) { c.VehicleID = seed.VehicleTom }, domain.ErrVehicleNotOwned},
+		{"unknown dealership", func(c *booking.BookCommand) { c.DealershipID = uuid.New() }, domain.ErrNotFound},
+		{"unknown service type", func(c *booking.BookCommand) { c.ServiceTypeID = uuid.New() }, domain.ErrNotFound},
+		{"unknown vehicle", func(c *booking.BookCommand) { c.VehicleID = uuid.New() }, domain.ErrNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, _ := newService(t, seed.Memory())
+			c := cmd(seed.OilChange, mon(10, 0))
+			tt.mod(&c)
+			if _, _, err := svc.Book(context.Background(), c); !errors.Is(err, tt.want) {
+				t.Errorf("err = %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCancel_FreesCapacity(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	a := mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0)))
+
+	if _, err := svc.Cancel(context.Background(), a.ID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	if _, err := svc.Cancel(context.Background(), a.ID); !errors.Is(err, domain.ErrAlreadyCancelled) {
+		t.Errorf("second cancel err = %v, want ErrAlreadyCancelled", err)
+	}
+	// Alice is free again.
+	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0)))
+}
+
+func TestBook_RetriesWithNextResourceAfterLosingARace(t *testing.T) {
+	store := seed.Memory()
+	// Simulate another request committing Alice + Bay 1 between our read
+	// and our insert.
+	store.BeforeInsert = func(s *memory.Store, a domain.Appointment) {
+		rival := a
+		rival.ID = uuid.New()
+		rival.IdempotencyKey = ""
+		s.PutAppointmentUnlocked(rival)
+	}
+	svc, m := newService(t, store)
+
+	a := mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+
+	if a.TechnicianID != seed.TechBen || a.BayID != seed.Bay2 {
+		t.Errorf("got %s/%s, want Ben/Bay 2 after retry", a.TechnicianName, a.BayName)
+	}
+	if got := m.get("conflict_retry"); got != 1 {
+		t.Errorf("conflict_retry = %d, want 1", got)
+	}
+}
+
+// alwaysConflict wraps a store and fails every insert with ErrConflict.
+type alwaysConflict struct {
+	booking.Store
+	inserts atomic.Int32
+}
+
+func (s *alwaysConflict) InsertAppointment(context.Context, domain.Appointment) error {
+	s.inserts.Add(1)
+	return domain.ErrConflict
+}
+
+func TestBook_RetriesAreBounded(t *testing.T) {
+	store := &alwaysConflict{Store: seed.Memory()}
+	svc, _ := newService(t, store)
+
+	_, _, err := svc.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
+
+	if !errors.Is(err, domain.ErrNoCapacity) {
+		t.Errorf("err = %v, want ErrNoCapacity", err)
+	}
+	if got := store.inserts.Load(); got != 3 {
+		t.Errorf("insert attempts = %d, want 3", got)
+	}
+}
+
+func TestBook_Idempotency(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	c := cmd(seed.OilChange, mon(10, 0))
+	c.IdempotencyKey = "req-123"
+
+	first, replay1, err := svc.Book(context.Background(), c)
+	if err != nil || replay1 {
+		t.Fatalf("first: err=%v replay=%v", err, replay1)
+	}
+	second, replay2, err := svc.Book(context.Background(), c)
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if !replay2 || second.ID != first.ID {
+		t.Errorf("expected replay of %s, got %s (replay=%v)", first.ID, second.ID, replay2)
+	}
+
+	c.Start = mon(14, 0)
+	if _, _, err := svc.Book(context.Background(), c); !errors.Is(err, domain.ErrIdempotencyMismatch) {
+		t.Errorf("reused key with different body: err = %v, want ErrIdempotencyMismatch", err)
+	}
+}
+
+func TestBook_ConcurrentRequestsNeverDoubleBook(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	const n = 20
+	var ok, full atomic.Int32
+	var wg sync.WaitGroup
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := svc.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, domain.ErrNoCapacity):
+				full.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	// Two bays and two general technicians: exactly two bookings fit.
+	if ok.Load() != 2 || full.Load() != n-2 {
+		t.Errorf("confirmed=%d no_capacity=%d, want 2 and %d", ok.Load(), full.Load(), n-2)
+	}
+}
+
+func TestAvailability(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0))) // Alice 10:00-10:45
+
+	starts, err := svc.Availability(context.Background(), seed.Dealership, seed.TyreChange, mon(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 45-min tyre jobs on a 30-min grid, 08:00 to 17:00 (must end by 18:00),
+	// minus 09:30 and 10:00 and 10:30 which overlap Alice's 10:00-10:45.
+	for _, s := range starts {
+		if s.Equal(mon(9, 30)) || s.Equal(mon(10, 0)) || s.Equal(mon(10, 30)) {
+			t.Errorf("slot %v should not be available", s)
+		}
+	}
+	if len(starts) != 19-3 {
+		t.Errorf("got %d slots, want 16: %v", len(starts), starts)
+	}
+	if !starts[0].Equal(mon(8, 0)) || !starts[len(starts)-1].Equal(mon(17, 0)) {
+		t.Errorf("first/last = %v/%v, want 08:00/17:00", starts[0], starts[len(starts)-1])
+	}
+}
