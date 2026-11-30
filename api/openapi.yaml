@@ -79,7 +79,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 'no_capacity: no qualified technician and bay are both free'
+          description: 'no_capacity: no qualified technician and bay are both free; vehicle_already_booked: the vehicle already has a confirmed appointment overlapping this time'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -220,7 +220,7 @@ components:
           properties:
             code:
               type: string
-              enum: [invalid_json, validation_failed, not_found, no_capacity, already_cancelled,
+              enum: [invalid_json, validation_failed, not_found, no_capacity, already_cancelled, vehicle_already_booked,
                      outside_opening_hours, start_in_past, vehicle_not_owned_by_customer,
                      idempotency_key_reused, not_ready, internal]
             message: { type: string }

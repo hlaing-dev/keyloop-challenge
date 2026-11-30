@@ -48,6 +48,13 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - `make cover` failed with the auto-downloaded Go toolchain for packages without tests; coverage now runs on the packages that have tests.
 - Mermaid diagrams did not render in every Markdown viewer, so they are also rendered to PNG in `docs/diagrams/` (sources kept as `.mmd`).
 
+## Independent review against the brief
+
+- **Asked:** a separate AI session, prompted as Keyloop's strictest reviewer, to grade the repository against the brief's four evaluation criteria and list must-fix problems, without changing code.
+- **Most important finding:** one vehicle could be booked into two overlapping appointments (for example in Bay 1 and Bay 2 at the same time). The technician and bay rules did not cover the car itself.
+- **Fix:** a third exclusion constraint, `no_vehicle_overlap` (migration 003), mapped to a non-retryable `409 vehicle_already_booked`, since picking another technician or bay cannot help. The in-memory store mirrors the rule.
+- **Verified:** new tests at service, HTTP and PostgreSQL level, including a concurrent same-vehicle race; the existing races now give each request its own car so they still exercise technicians and bays. Full suite against PostgreSQL, race tests repeated 10 times, and the demo script re-run on a fresh Docker stack.
+
 ## End-to-end verification
 
 - `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: about 88% of statements in `internal/...`.

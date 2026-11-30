@@ -237,6 +237,7 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err er
 		{domain.ErrNotFound, http.StatusNotFound, "not_found"},
 		{domain.ErrNoCapacity, http.StatusConflict, "no_capacity"},
 		{domain.ErrAlreadyCancelled, http.StatusConflict, "already_cancelled"},
+		{domain.ErrVehicleAlreadyBooked, http.StatusConflict, "vehicle_already_booked"},
 		{domain.ErrOutsideOpeningHours, http.StatusUnprocessableEntity, "outside_opening_hours"},
 		{domain.ErrStartInPast, http.StatusUnprocessableEntity, "start_in_past"},
 		{domain.ErrVehicleNotOwned, http.StatusUnprocessableEntity, "vehicle_not_owned_by_customer"},

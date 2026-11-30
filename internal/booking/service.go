@@ -24,7 +24,8 @@ type Store interface {
 	// by name, each with their confirmed bookings overlapping window.
 	LoadCapacity(ctx context.Context, dealershipID uuid.UUID, window domain.Interval) (domain.Capacity, error)
 	// InsertAppointment must be atomic and return domain.ErrConflict if the
-	// technician or bay already has an overlapping confirmed booking, and
+	// technician or bay already has an overlapping confirmed booking,
+	// domain.ErrVehicleAlreadyBooked if the vehicle does, and
 	// domain.ErrDuplicateIdempotency if the idempotency key is taken.
 	InsertAppointment(ctx context.Context, a domain.Appointment) error
 	GetAppointment(ctx context.Context, id uuid.UUID) (domain.Appointment, error)
@@ -156,6 +157,9 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment
 			s.metrics.BookingOutcome("conflict_retry")
 			s.log.WarnContext(ctx, "booking conflict, retrying", "attempt", attempt)
 			continue
+		case errors.Is(err, domain.ErrVehicleAlreadyBooked):
+			s.metrics.BookingOutcome("vehicle_already_booked")
+			return domain.Appointment{}, false, err
 		case errors.Is(err, domain.ErrDuplicateIdempotency):
 			// A concurrent request with the same key won the race.
 			existing, gerr := s.store.GetAppointmentByIdempotencyKey(ctx, cmd.IdempotencyKey)

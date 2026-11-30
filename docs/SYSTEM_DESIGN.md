@@ -29,6 +29,7 @@ Non-goals (for this challenge): authentication UI, payments, notifications, tech
 | A7 | Customers and vehicles are pre-registered (seeded here); the vehicle must belong to the customer. | Customer/vehicle management is another bounded context (CRM/DMS). |
 | A8 | Cancelling an appointment frees its resources (status `cancelled`, row kept for audit). | Needed to show that capacity comes back; deleting history is bad practice. |
 | A9 | No auth in the demo. Production would put the API behind an API gateway with OIDC/JWT and dealership-scoped RBAC. | Time-boxed challenge; called out explicitly in section 9. |
+| A10 | A vehicle can have only one confirmed appointment at any instant, across all dealerships. An overlapping request gets `409 vehicle_already_booked`. | A car cannot be in two bays at once. A third exclusion constraint, `no_vehicle_overlap`, enforces it, so it also holds under concurrency. |
 
 ## 3. Architecture
 
@@ -47,9 +48,9 @@ Layering is **ports and adapters**: the domain package has no imports from HTTP 
 | `internal/booking` | Use cases: `CheckAvailability`, `Book`, `Cancel`, `Get`. Owns the allocation policy and the retry-on-conflict loop. Depends on a `Store` interface. |
 | `internal/domain` | Pure types and rules: `Interval.Overlaps`, opening-hours check, `pickResources` (choose a free qualified technician and free bay from candidates + busy intervals). |
 | `internal/store/memory` | In-memory `Store` with the same no-overlap rule, used by fast service and HTTP tests. |
-| `internal/store/postgres` | `Store` implementation using pgx. Inserts run in a short transaction holding a per-dealership advisory lock; translates `23P01` (exclusion violation) and `40P01` (deadlock) into a retryable `domain.ErrConflict`. |
+| `internal/store/postgres` | `Store` implementation using pgx. Inserts run in a short transaction holding a per-dealership advisory lock; translates `23P01` on the technician or bay constraint and `40P01` (deadlock) into a retryable `domain.ErrConflict`, and `23P01` on `no_vehicle_overlap` into the non-retryable `domain.ErrVehicleAlreadyBooked`. |
 | `migrations/` | Embedded SQL migrations (schema + demo seed data), applied on start-up. |
-| PostgreSQL | System of record. Two `EXCLUDE USING gist` constraints make overlapping confirmed bookings for the same bay or technician **impossible at the data layer**. |
+| PostgreSQL | System of record. Three `EXCLUDE USING gist` constraints make overlapping confirmed bookings for the same bay, technician or vehicle **impossible at the data layer**. |
 
 ## 4. Data model
 
@@ -64,6 +65,8 @@ ALTER TABLE appointment ADD CONSTRAINT no_technician_overlap
   EXCLUDE USING gist (technician_id WITH =, slot WITH &&) WHERE (status = 'confirmed');
 ALTER TABLE appointment ADD CONSTRAINT no_bay_overlap
   EXCLUDE USING gist (bay_id WITH =, slot WITH &&) WHERE (status = 'confirmed');
+ALTER TABLE appointment ADD CONSTRAINT no_vehicle_overlap
+  EXCLUDE USING gist (vehicle_id WITH =, slot WITH &&) WHERE (status = 'confirmed');
 ```
 
 `slot` is a `tstzrange` with `[)` bounds, matching assumption A4.
@@ -73,7 +76,7 @@ ALTER TABLE appointment ADD CONSTRAINT no_bay_overlap
 | Method and path | Purpose | Success | Errors |
 |---|---|---|---|
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | List start times on that local date where a qualified technician and a bay are both free (30-minute grid). | 200 | 400, 404 |
-| `POST /v1/appointments` | Book: `{dealership_id, customer_id, vehicle_id, service_type_id, start_time}`. Optional `Idempotency-Key` header. | 201 + appointment | 400, 404, 409 `no_capacity`, 422 `outside_opening_hours` |
+| `POST /v1/appointments` | Book: `{dealership_id, customer_id, vehicle_id, service_type_id, start_time}`. Optional `Idempotency-Key` header. | 201 + appointment | 400, 404, 409 `no_capacity` or `vehicle_already_booked`, 422 `outside_opening_hours` |
 | `GET /v1/appointments/{id}` | Read a booking. | 200 | 404 |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources. | 200 | 404, 409 already cancelled |
 | `GET /healthz`, `GET /readyz` | Liveness, readiness (DB ping). | 200 | 503 |
@@ -112,7 +115,7 @@ Availability (`GET .../availability`) uses the same `pickResources` function, so
 | Signal | What | How |
 |---|---|---|
 | **Logs** | One structured JSON line per request: `request_id`, route pattern, status, `duration_ms`. Service logs carry the same `request_id` via a context-aware `slog` handler. Booking decisions log `appointment_id`, technician, bay, attempt count. No personal data (names, emails, VINs) in logs. | `slog` + middleware; `X-Request-ID` accepted or generated and echoed back. |
-| **Metrics** | `http_requests_total{route,method,status}`, `http_request_duration_seconds{route}` (histogram), `bookings_total{outcome}` with outcomes `confirmed`, `no_capacity`, `conflict_retry`, `outside_opening_hours`, `rejected`, `idempotent_replay`, `not_found`, `error`; Go runtime and process metrics. Planned: pgx pool stats. | Prometheus `/metrics`. |
+| **Metrics** | `http_requests_total{route,method,status}`, `http_request_duration_seconds{route}` (histogram), `bookings_total{outcome}` with outcomes `confirmed`, `no_capacity`, `conflict_retry`, `vehicle_already_booked`, `outside_opening_hours`, `rejected`, `idempotent_replay`, `not_found`, `error`; Go runtime and process metrics. Planned: pgx pool stats. | Prometheus `/metrics`. |
 | **Tracing** | Design: OpenTelemetry spans for HTTP handler, booking use case and each SQL query, exported via OTLP to a collector (X-Ray / Tempo / Jaeger). Request ID becomes a span attribute so logs and traces join up. | Not implemented in the time box; middleware seam is in place. |
 | **Health** | `/healthz` (process up), `/readyz` (DB reachable) for load balancer and ECS/Kubernetes probes. | |
 | **Alerts (proposed)** | p95 booking latency > 300 ms for 5 min; 5xx rate > 1%; `no_capacity` ratio jump (business signal: dealership is overbooked); conflict retries spike (contention). | Grafana / CloudWatch alarms. |

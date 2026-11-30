@@ -1,6 +1,6 @@
 // Package memory is an in-memory booking.Store. It enforces the same
-// no-overlap rule as the Postgres exclusion constraints, under a mutex, so it
-// is a faithful fake for service and HTTP tests.
+// no-overlap rules as the Postgres exclusion constraints (technician, bay and
+// vehicle), under a mutex, so it is a faithful fake for service and HTTP tests.
 package memory
 
 import (
@@ -144,12 +144,23 @@ func (s *Store) InsertAppointment(_ context.Context, a domain.Appointment) error
 		if a.IdempotencyKey != "" && e.IdempotencyKey == a.IdempotencyKey {
 			return domain.ErrDuplicateIdempotency
 		}
+	}
+	// A vehicle clash wins over a resource clash: retrying with another
+	// technician or bay cannot fix it.
+	resourceTaken := false
+	for _, e := range s.appts {
 		if e.Status != domain.StatusConfirmed || !e.Slot.Overlaps(a.Slot) {
 			continue
 		}
-		if e.TechnicianID == a.TechnicianID || e.BayID == a.BayID {
-			return domain.ErrConflict
+		if e.VehicleID == a.VehicleID {
+			return domain.ErrVehicleAlreadyBooked
 		}
+		if e.TechnicianID == a.TechnicianID || e.BayID == a.BayID {
+			resourceTaken = true
+		}
+	}
+	if resourceTaken {
+		return domain.ErrConflict
 	}
 	s.appts[a.ID] = a
 	return nil

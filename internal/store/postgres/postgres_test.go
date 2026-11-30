@@ -7,6 +7,7 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	store = postgres.New(pool)
+	if err := seedVehicles(ctx, 40); err != nil {
+		panic(err)
+	}
 	code := m.Run()
 	pool.Close()
 	os.Exit(code)
@@ -57,6 +61,31 @@ func reset(t *testing.T) {
 	if _, err := pool.Exec(context.Background(), `TRUNCATE appointment`); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// vehicles are extra cars owned by Jane, so tests can make many bookings at
+// once without tripping the no_vehicle_overlap constraint.
+var (
+	vehicles    []uuid.UUID
+	nextVehicle atomic.Int32
+)
+
+func seedVehicles(ctx context.Context, n int) error {
+	for i := range n {
+		id := uuid.New()
+		_, err := pool.Exec(ctx, `INSERT INTO vehicle (id, customer_id, vin, make, model) VALUES ($1, $2, $3, 'Test', 'Car')`,
+			id, seed.CustomerJane, fmt.Sprintf("TESTVIN%010d", i))
+		if err != nil {
+			return err
+		}
+		vehicles = append(vehicles, id)
+	}
+	return nil
+}
+
+// freshVehicle returns a seeded vehicle not handed out before in this run.
+func freshVehicle() uuid.UUID {
+	return vehicles[int(nextVehicle.Add(1)-1)%len(vehicles)]
 }
 
 func mon(h, m int) time.Time { return time.Date(2026, 12, 7, h, m, 0, 0, time.UTC) }
@@ -72,10 +101,13 @@ func cmd(st uuid.UUID, start time.Time) booking.BookCommand {
 	}
 }
 
+// appt builds a fixture appointment. Each one gets its own vehicle so that
+// only the technician and bay constraints are exercised unless a test sets
+// VehicleID itself.
 func appt(tech, bay uuid.UUID, start, end time.Time) domain.Appointment {
 	return domain.Appointment{
 		ID: uuid.New(), DealershipID: seed.Dealership, CustomerID: seed.CustomerJane,
-		VehicleID: seed.VehicleJane, ServiceTypeID: seed.OilChange,
+		VehicleID: freshVehicle(), ServiceTypeID: seed.OilChange,
 		TechnicianID: tech, BayID: bay, Slot: domain.Interval{Start: start, End: end},
 		Status: domain.StatusConfirmed, CreatedAt: time.Now().UTC(),
 	}
@@ -138,6 +170,20 @@ func TestExclusionConstraints(t *testing.T) {
 		err := store.InsertAppointment(ctx, appt(seed.TechBen, seed.Bay1, mon(10, 59), mon(11, 30)))
 		if !errors.Is(err, domain.ErrConflict) {
 			t.Errorf("err = %v, want ErrConflict", err)
+		}
+	})
+
+	t.Run("same vehicle overlapping is rejected and not retryable", func(t *testing.T) {
+		reset(t)
+		first := appt(seed.TechAlice, seed.Bay1, mon(10, 0), mon(11, 0))
+		if err := store.InsertAppointment(ctx, first); err != nil {
+			t.Fatal(err)
+		}
+		second := appt(seed.TechBen, seed.Bay2, mon(10, 30), mon(11, 30))
+		second.VehicleID = first.VehicleID
+		err := store.InsertAppointment(ctx, second)
+		if !errors.Is(err, domain.ErrVehicleAlreadyBooked) || errors.Is(err, domain.ErrConflict) {
+			t.Errorf("err = %v, want ErrVehicleAlreadyBooked only", err)
 		}
 	})
 
@@ -229,11 +275,13 @@ func TestConcurrentBookingsNeverDoubleBook(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for range n {
+		c := cmd(seed.OilChange, mon(10, 0))
+		c.VehicleID = freshVehicle() // one car per request: only technicians and bays are contended
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _, err := s.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
+			_, _, err := s.Book(context.Background(), c)
 			switch {
 			case err == nil:
 				ok.Add(1)
@@ -253,12 +301,47 @@ func TestConcurrentBookingsNeverDoubleBook(t *testing.T) {
 	err := pool.QueryRow(context.Background(), `
 		SELECT count(*) FROM appointment a JOIN appointment b
 		  ON a.id < b.id AND a.status = 'confirmed' AND b.status = 'confirmed'
-		 AND a.slot && b.slot AND (a.technician_id = b.technician_id OR a.bay_id = b.bay_id)`).Scan(&overlaps)
+		 AND a.slot && b.slot
+		 AND (a.technician_id = b.technician_id OR a.bay_id = b.bay_id OR a.vehicle_id = b.vehicle_id)`).Scan(&overlaps)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if overlaps != 0 {
 		t.Errorf("found %d overlapping bookings in the database", overlaps)
+	}
+}
+
+// The same car requested many times at once for one slot: exactly one booking
+// wins and every other request is told the vehicle is already booked, even
+// though a technician and a bay are still free.
+func TestConcurrentBookingsSameVehicle(t *testing.T) {
+	reset(t)
+	s := svc()
+	const n = 10
+	var ok, vehicleBusy atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, err := s.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, domain.ErrVehicleAlreadyBooked):
+				vehicleBusy.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if ok.Load() != 1 || vehicleBusy.Load() != n-1 {
+		t.Errorf("confirmed=%d vehicle_already_booked=%d, want 1 and %d", ok.Load(), vehicleBusy.Load(), n-1)
 	}
 }
 

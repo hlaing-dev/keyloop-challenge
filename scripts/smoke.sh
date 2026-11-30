@@ -12,7 +12,7 @@ JANE_CAR=f1000000-0000-0000-0000-000000000001
 TOM=c1000000-0000-0000-0000-000000000002
 TOM_CAR=f1000000-0000-0000-0000-000000000002
 OIL=a1000000-0000-0000-0000-000000000001 # 60 min, general
-EV=a1000000-0000-0000-0000-000000000003  # 90 min, ev
+TYRES=a1000000-0000-0000-0000-000000000004 # 45 min, tyres (only Alice)
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -44,11 +44,14 @@ OUT2=$(book $TOM $TOM_CAR $OIL "${DATE}T10:30:00Z")
 echo "$OUT2" | head -1 | jq '{technician: .technician.name, bay: .service_bay.name}'
 ID2=$(echo "$OUT2" | head -1 | jq -r .id)
 
-step "EV check 10:30 -> Chloe is free, but both bays are taken -> 409 no_capacity"
-book $TOM $TOM_CAR $EV "${DATE}T10:30:00Z"
+step "Tom's car again at 11:00 -> Alice and Bay 1 are free, but his car is in Bay 2 until 11:30 -> 409 vehicle_already_booked"
+book $TOM $TOM_CAR $OIL "${DATE}T11:00:00Z"
 
-step "Back-to-back: oil change 11:00 -> Alice and Bay 1 again (half-open intervals)"
-book $TOM $TOM_CAR $OIL "${DATE}T11:00:00Z" | head -1 | jq '{technician: .technician.name, bay: .service_bay.name}'
+step "Back-to-back: Jane's oil change 11:00 -> Alice and Bay 1 again (half-open intervals)"
+book $JANE $JANE_CAR $OIL "${DATE}T11:00:00Z" | head -1 | jq '{technician: .technician.name, bay: .service_bay.name}'
+
+step "Tyres for Tom 11:30 -> Bay 2 is free, but only Alice does tyres and she is busy until 12:00 -> 409 no_capacity"
+book $TOM $TOM_CAR $TYRES "${DATE}T11:30:00Z"
 
 step "Outside opening hours (17:30 + 60 min > 18:00) -> 422"
 book $JANE $JANE_CAR $OIL "${DATE}T17:30:00Z"
@@ -56,11 +59,11 @@ book $JANE $JANE_CAR $OIL "${DATE}T17:30:00Z"
 step "Vehicle does not belong to customer -> 422"
 book $JANE $TOM_CAR $OIL "${DATE}T14:00:00Z"
 
-step "Cancel Tom's 10:30 booking -> Ben and Bay 2 are released"
+step "Cancel Tom's 10:30 booking -> Ben, Bay 2 and Tom's car are released"
 curl -s -X POST "$API/v1/appointments/$ID2/cancel" | jq '{id, status}'
 
-step "EV check 10:30 again -> now succeeds (Ben, Bay 2)"
-book $TOM $TOM_CAR $EV "${DATE}T10:30:00Z" | head -1 | jq '{technician: .technician.name, bay: .service_bay.name}'
+step "Tom's car at 11:00 again -> now succeeds (Ben, Bay 2)"
+book $TOM $TOM_CAR $OIL "${DATE}T11:00:00Z" | head -1 | jq '{technician: .technician.name, bay: .service_bay.name}'
 
 step "Metrics (booking outcomes)"
 curl -s "$API/metrics" | grep '^bookings_total'

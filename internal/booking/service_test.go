@@ -57,6 +57,22 @@ func cmd(serviceType uuid.UUID, start time.Time) booking.BookCommand {
 	}
 }
 
+// tomCmd is cmd for Tom and his car, so it never clashes with Jane's car.
+func tomCmd(serviceType uuid.UUID, start time.Time) booking.BookCommand {
+	c := cmd(serviceType, start)
+	c.CustomerID, c.VehicleID = seed.CustomerTom, seed.VehicleTom
+	return c
+}
+
+// withOwnVehicle registers a fresh vehicle for Jane and returns cmd for it,
+// for tests that need many bookings at once without a vehicle clash.
+func withOwnVehicle(store *memory.Store, serviceType uuid.UUID, start time.Time) booking.BookCommand {
+	c := cmd(serviceType, start)
+	c.VehicleID = uuid.New()
+	store.AddVehicle(domain.Vehicle{ID: c.VehicleID, CustomerID: seed.CustomerJane, VIN: "TEST", Make: "Test", Model: "Car"})
+	return c
+}
+
 func mustBook(t *testing.T, svc *booking.Service, c booking.BookCommand) domain.Appointment {
 	t.Helper()
 	a, _, err := svc.Book(context.Background(), c)
@@ -86,7 +102,7 @@ func TestBook_SecondRequestGetsNextFreeResources(t *testing.T) {
 	svc, _ := newService(t, seed.Memory())
 	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
 
-	b := mustBook(t, svc, cmd(seed.OilChange, mon(10, 30)))
+	b := mustBook(t, svc, tomCmd(seed.OilChange, mon(10, 30)))
 
 	if b.TechnicianID != seed.TechBen || b.BayID != seed.Bay2 {
 		t.Errorf("got %s/%s, want Ben/Bay 2", b.TechnicianName, b.BayName)
@@ -94,12 +110,13 @@ func TestBook_SecondRequestGetsNextFreeResources(t *testing.T) {
 }
 
 func TestBook_BayIsTheBottleneck(t *testing.T) {
-	svc, _ := newService(t, seed.Memory())
-	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0))) // Alice, Bay 1
-	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0))) // Ben, Bay 2
+	store := seed.Memory()
+	svc, _ := newService(t, store)
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))    // Alice, Bay 1
+	mustBook(t, svc, tomCmd(seed.OilChange, mon(10, 0))) // Ben, Bay 2
 
 	// Chloe (ev) is free, but both bays are taken.
-	_, _, err := svc.Book(context.Background(), cmd(seed.EVBatteryCheck, mon(10, 30)))
+	_, _, err := svc.Book(context.Background(), withOwnVehicle(store, seed.EVBatteryCheck, mon(10, 30)))
 	if !errors.Is(err, domain.ErrNoCapacity) {
 		t.Fatalf("err = %v, want ErrNoCapacity", err)
 	}
@@ -110,7 +127,7 @@ func TestBook_TechnicianIsTheBottleneck(t *testing.T) {
 	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0))) // only Alice has tyres
 
 	// Bay 2 is free, but no other tyre-qualified technician exists.
-	_, _, err := svc.Book(context.Background(), cmd(seed.TyreChange, mon(10, 15)))
+	_, _, err := svc.Book(context.Background(), tomCmd(seed.TyreChange, mon(10, 15)))
 	if !errors.Is(err, domain.ErrNoCapacity) {
 		t.Fatalf("err = %v, want ErrNoCapacity", err)
 	}
@@ -125,6 +142,34 @@ func TestBook_BackToBackReusesSameResources(t *testing.T) {
 	if b.TechnicianID != seed.TechAlice || b.BayID != seed.Bay1 {
 		t.Errorf("got %s/%s, want Alice/Bay 1 again (half-open intervals)", b.TechnicianName, b.BayName)
 	}
+}
+
+func TestBook_SameVehicleCannotOverlap(t *testing.T) {
+	svc, m := newService(t, seed.Memory())
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0))) // Jane's car, Alice, Bay 1
+
+	// Ben and Bay 2 are free, but Jane's car is already in Bay 1 until 11:00.
+	_, _, err := svc.Book(context.Background(), cmd(seed.OilChange, mon(10, 30)))
+	if !errors.Is(err, domain.ErrVehicleAlreadyBooked) {
+		t.Fatalf("err = %v, want ErrVehicleAlreadyBooked", err)
+	}
+	if got := m.get("vehicle_already_booked"); got != 1 {
+		t.Errorf("vehicle_already_booked = %d, want 1", got)
+	}
+	if got := m.get("conflict_retry"); got != 0 {
+		t.Errorf("conflict_retry = %d, want 0 (a vehicle clash is not retryable)", got)
+	}
+	// Back to back with the same car is fine (half-open intervals).
+	mustBook(t, svc, cmd(seed.OilChange, mon(11, 0)))
+}
+
+func TestBook_CancelFreesVehicle(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	a := mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+	if _, err := svc.Cancel(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 30)))
 }
 
 func TestBook_ValidationErrors(t *testing.T) {
@@ -174,6 +219,7 @@ func TestBook_RetriesWithNextResourceAfterLosingARace(t *testing.T) {
 	store.BeforeInsert = func(s *memory.Store, a domain.Appointment) {
 		rival := a
 		rival.ID = uuid.New()
+		rival.CustomerID, rival.VehicleID = seed.CustomerTom, seed.VehicleTom
 		rival.IdempotencyKey = ""
 		s.PutAppointmentUnlocked(rival)
 	}
@@ -238,15 +284,17 @@ func TestBook_Idempotency(t *testing.T) {
 }
 
 func TestBook_ConcurrentRequestsNeverDoubleBook(t *testing.T) {
-	svc, _ := newService(t, seed.Memory())
+	store := seed.Memory()
+	svc, _ := newService(t, store)
 	const n = 20
 	var ok, full atomic.Int32
 	var wg sync.WaitGroup
 	for range n {
+		c := withOwnVehicle(store, seed.OilChange, mon(10, 0))
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, err := svc.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
+			_, _, err := svc.Book(context.Background(), c)
 			switch {
 			case err == nil:
 				ok.Add(1)

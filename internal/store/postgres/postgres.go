@@ -23,6 +23,7 @@ const (
 	sqlStateUniqueViolation    = "23505"
 	sqlStateDeadlock           = "40P01"
 	idempotencyConstraint      = "appointment_idempotency_key_key"
+	vehicleOverlapConstraint   = "no_vehicle_overlap"
 	migrationLockID            = 7_240_001 // arbitrary, app-wide advisory lock key
 )
 
@@ -234,6 +235,9 @@ func (s *Store) InsertAppointment(ctx context.Context, a domain.Appointment) err
 		case pgErr.Code == sqlStateDeadlock:
 			// Defence in depth (e.g. a writer that bypasses the lock): retryable.
 			return fmt.Errorf("%w: deadlock", domain.ErrConflict)
+		case pgErr.Code == sqlStateExclusionViolation && pgErr.ConstraintName == vehicleOverlapConstraint:
+			// Not retryable: picking another technician or bay cannot help.
+			return domain.ErrVehicleAlreadyBooked
 		case pgErr.Code == sqlStateExclusionViolation:
 			return fmt.Errorf("%w: %s", domain.ErrConflict, pgErr.ConstraintName)
 		case pgErr.Code == sqlStateUniqueViolation && pgErr.ConstraintName == idempotencyConstraint:

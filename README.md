@@ -42,9 +42,9 @@ What the tests cover:
 | Layer | File | Highlights |
 |---|---|---|
 | Domain (pure) | `internal/domain/domain_test.go` | Half-open interval overlap table, opening hours across DST and across a UTC date boundary, resource picking (technician bottleneck, bay bottleneck, unqualified staff), availability grid. |
-| Booking service | `internal/booking/service_test.go` | Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, retry after losing a race, retries are bounded, idempotency replay and misuse, 20 concurrent requests produce exactly 2 bookings. |
+| Booking service | `internal/booking/service_test.go` | Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, the same vehicle cannot be booked into overlapping slots, retry after losing a race, retries are bounded, idempotency replay and misuse, 20 concurrent requests (one car each) produce exactly 2 bookings. |
 | HTTP | `internal/httpapi/server_test.go` | Full book/get/cancel flow, every error code and status, `Idempotency-Key` and `Idempotent-Replayed`, request ID echo and sanitising, `/readyz`, Prometheus counters. |
-| PostgreSQL | `internal/store/postgres/postgres_test.go` | Migrations idempotent, seed matches the in-memory fixture, exclusion constraints (technician, bay, back-to-back, cancelled rows ignored), **25 concurrent bookings through the real DB confirm exactly 2 with zero overlapping rows**, concurrent same-key requests create one appointment. |
+| PostgreSQL | `internal/store/postgres/postgres_test.go` | Migrations idempotent, seed matches the in-memory fixture, exclusion constraints (technician, bay, vehicle, back-to-back, cancelled rows ignored), **25 concurrent bookings through the real DB confirm exactly 2 with zero overlapping rows**, 10 concurrent requests for the same car confirm exactly 1, concurrent same-key requests create one appointment. |
 
 Postgres tests run only when `TEST_DATABASE_URL` is set, so `go test ./...` works anywhere. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, all tests with `-race` against a Postgres service, and `govulncheck`.
 
@@ -53,7 +53,7 @@ Postgres tests run only when `TEST_DATABASE_URL` is set, so `go test ./...` work
 | Method and path | Purpose |
 |---|---|
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | Bookable start times (30-minute grid) for that local date |
-| `POST /v1/appointments` | Book. `201` with the assigned technician and bay, `409 no_capacity`, `422` rule violations. Optional `Idempotency-Key` header. |
+| `POST /v1/appointments` | Book. `201` with the assigned technician and bay, `409 no_capacity` or `409 vehicle_already_booked`, `422` rule violations. Optional `Idempotency-Key` header. |
 | `GET /v1/appointments/{id}` | Read a booking |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources |
 | `GET /healthz`, `/readyz`, `/metrics` | Liveness, readiness (DB ping), Prometheus |
@@ -82,7 +82,7 @@ Errors always look like `{"error":{"code":"no_capacity","message":"…","fields"
 
 1. The service reads the dealership's technicians and bays with their overlapping bookings (no locks) and picks the first qualified technician and first bay that are both free (`domain.PickResources`).
 2. It inserts the appointment in a short transaction holding a per-dealership advisory lock.
-3. Two Postgres `EXCLUDE USING gist (… WITH =, slot WITH &&)` constraints make an overlapping confirmed booking for the same technician or bay impossible. If a concurrent request won, the insert fails with `23P01`, and the service re-reads and tries the next free pair (max 3 attempts), else `409`.
+3. Three Postgres `EXCLUDE USING gist (… WITH =, slot WITH &&)` constraints make an overlapping confirmed booking for the same technician, bay or vehicle impossible. If a concurrent request won a technician or bay, the insert fails with `23P01`, and the service re-reads and tries the next free pair (max 3 attempts), else `409 no_capacity`. A vehicle clash is not retried: it returns `409 vehicle_already_booked` straight away.
 
 Details, alternatives and the deadlock we found on the way are in [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md#6-data-flow-booking-a-slot).
 

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 	"github.com/hlaing-dev/keyloop-challenge/internal/httpapi"
 	"github.com/hlaing-dev/keyloop-challenge/internal/seed"
@@ -33,9 +35,13 @@ func newServer(t *testing.T) *httptest.Server {
 }
 
 func bookBody(start string) string {
+	return bookBodyFor(seed.CustomerJane, seed.VehicleJane, start)
+}
+
+func bookBodyFor(customer, vehicle uuid.UUID, start string) string {
 	return `{"dealership_id":"` + seed.Dealership.String() +
-		`","customer_id":"` + seed.CustomerJane.String() +
-		`","vehicle_id":"` + seed.VehicleJane.String() +
+		`","customer_id":"` + customer.String() +
+		`","vehicle_id":"` + vehicle.String() +
 		`","service_type_id":"` + seed.OilChange.String() +
 		`","start_time":"` + start + `"}`
 }
@@ -98,10 +104,13 @@ func TestBookGetCancelFlow(t *testing.T) {
 
 func TestBookErrorMapping(t *testing.T) {
 	ts := newServer(t)
-	// Fill both bays at 10:00.
-	for range 2 {
-		if resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"), nil); resp.StatusCode != 201 {
-			t.Fatalf("setup: %d %v", resp.StatusCode, body)
+	// Fill both bays at 10:00, one with Jane's car and one with Tom's.
+	for _, body := range []string{
+		bookBody("2026-12-07T10:00:00Z"),
+		bookBodyFor(seed.CustomerTom, seed.VehicleTom, "2026-12-07T10:00:00Z"),
+	} {
+		if resp, out := do(t, "POST", ts.URL+"/v1/appointments", body, nil); resp.StatusCode != 201 {
+			t.Fatalf("setup: %d %v", resp.StatusCode, out)
 		}
 	}
 
@@ -128,6 +137,18 @@ func TestBookErrorMapping(t *testing.T) {
 				t.Errorf("got %d %q, want %d %q (body %v)", resp.StatusCode, errCode(body), tt.status, tt.code, body)
 			}
 		})
+	}
+}
+
+func TestBookSameVehicleOverlapping(t *testing.T) {
+	ts := newServer(t)
+	if resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"), nil); resp.StatusCode != 201 {
+		t.Fatalf("setup: %d %v", resp.StatusCode, body)
+	}
+
+	resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:30:00Z"), nil)
+	if resp.StatusCode != http.StatusConflict || errCode(body) != "vehicle_already_booked" {
+		t.Errorf("got %d %q, want 409 vehicle_already_booked (body %v)", resp.StatusCode, errCode(body), body)
 	}
 }
 
