@@ -1,0 +1,194 @@
+// Package domain holds the scheduling rules. It has no dependencies on HTTP
+// or SQL so the business logic can be unit-tested in isolation.
+package domain
+
+import (
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Sentinel errors. The HTTP layer maps these to status codes.
+var (
+	ErrNotFound             = errors.New("not found")
+	ErrValidation           = errors.New("validation failed")
+	ErrNoCapacity           = errors.New("no qualified technician and service bay are both free for the requested time")
+	ErrConflict             = errors.New("resource was booked concurrently")
+	ErrOutsideOpeningHours  = errors.New("requested time is outside the dealership's opening hours")
+	ErrStartInPast          = errors.New("requested start time is in the past")
+	ErrVehicleNotOwned      = errors.New("vehicle does not belong to the customer")
+	ErrAlreadyCancelled     = errors.New("appointment is already cancelled")
+	ErrIdempotencyMismatch  = errors.New("idempotency key was already used with a different request")
+	ErrDuplicateIdempotency = errors.New("idempotency key already exists")
+)
+
+// Interval is a half-open time range [Start, End). Back-to-back intervals
+// (one ends exactly when the next starts) do not overlap.
+type Interval struct {
+	Start time.Time
+	End   time.Time
+}
+
+// Overlaps reports whether the two half-open intervals share any instant.
+func (a Interval) Overlaps(b Interval) bool {
+	return a.Start.Before(b.End) && b.Start.Before(a.End)
+}
+
+// Valid reports whether the interval has a positive length.
+func (a Interval) Valid() bool { return a.End.After(a.Start) }
+
+// ClockTime is a wall-clock time of day, in minutes after local midnight.
+type ClockTime int
+
+// NewClockTime builds a ClockTime from hours and minutes.
+func NewClockTime(h, m int) ClockTime { return ClockTime(h*60 + m) }
+
+// Dealership is a site with its own time zone and opening hours.
+type Dealership struct {
+	ID       uuid.UUID
+	Name     string
+	Location *time.Location
+	Opens    ClockTime
+	Closes   ClockTime
+}
+
+// DayWindow returns the opening hours on the given local calendar date as an
+// absolute interval. time.Date normalises DST gaps correctly.
+func (d Dealership) DayWindow(year int, month time.Month, day int) Interval {
+	at := func(c ClockTime) time.Time {
+		return time.Date(year, month, day, int(c)/60, int(c)%60, 0, 0, d.Location)
+	}
+	return Interval{Start: at(d.Opens), End: at(d.Closes)}
+}
+
+// WithinOpeningHours reports whether the slot starts and ends on the same
+// local day inside opening hours.
+func (d Dealership) WithinOpeningHours(slot Interval) bool {
+	local := slot.Start.In(d.Location)
+	w := d.DayWindow(local.Year(), local.Month(), local.Day())
+	return !slot.Start.Before(w.Start) && !slot.End.After(w.End)
+}
+
+// ServiceType describes a job: how long it takes and which skill it needs.
+type ServiceType struct {
+	ID            uuid.UUID
+	Name          string
+	Duration      time.Duration
+	RequiredSkill string
+}
+
+// Vehicle belongs to exactly one customer.
+type Vehicle struct {
+	ID         uuid.UUID
+	CustomerID uuid.UUID
+	VIN        string
+	Make       string
+	Model      string
+}
+
+// Resource is a bookable thing (technician or bay) with its existing
+// confirmed bookings in the window of interest.
+type Resource struct {
+	ID   uuid.UUID
+	Name string
+	Busy []Interval
+}
+
+// FreeFor reports whether none of the resource's bookings overlap the slot.
+func (r Resource) FreeFor(slot Interval) bool {
+	for _, b := range r.Busy {
+		if b.Overlaps(slot) {
+			return false
+		}
+	}
+	return true
+}
+
+// Technician is a Resource with skills.
+type Technician struct {
+	Resource
+	Skills []string
+}
+
+// QualifiedFor reports whether the technician has the skill.
+func (t Technician) QualifiedFor(skill string) bool { return slices.Contains(t.Skills, skill) }
+
+// Capacity is a snapshot of a dealership's technicians and bays, each with
+// their confirmed bookings. Callers pass resources in a stable order (by name)
+// so allocation is deterministic.
+type Capacity struct {
+	Technicians []Technician
+	Bays        []Resource
+}
+
+// Allocation is the pair of resources chosen for a booking.
+type Allocation struct {
+	Technician Resource
+	Bay        Resource
+}
+
+// PickResources chooses the first qualified technician and the first bay that
+// are both free for the whole slot. ok is false if no such pair exists.
+// Technicians and bays are independent, so picking the first free of each is
+// enough: any free technician can work in any free bay (assumption A2).
+func PickResources(c Capacity, skill string, slot Interval) (a Allocation, ok bool) {
+	techOK, bayOK := false, false
+	for _, t := range c.Technicians {
+		if t.QualifiedFor(skill) && t.FreeFor(slot) {
+			a.Technician, techOK = t.Resource, true
+			break
+		}
+	}
+	for _, b := range c.Bays {
+		if b.FreeFor(slot) {
+			a.Bay, bayOK = b, true
+			break
+		}
+	}
+	return a, techOK && bayOK
+}
+
+// AvailableStarts lists start times on a local date, on a fixed grid from
+// opening time, where the whole service fits inside opening hours and a
+// qualified technician and a bay are both free. Starts before notBefore are
+// skipped (you cannot book the past).
+func AvailableStarts(d Dealership, year int, month time.Month, day int, st ServiceType,
+	c Capacity, step time.Duration, notBefore time.Time,
+) []time.Time {
+	w := d.DayWindow(year, month, day)
+	var out []time.Time
+	for s := w.Start; !s.Add(st.Duration).After(w.End); s = s.Add(step) {
+		if s.Before(notBefore) {
+			continue
+		}
+		if _, ok := PickResources(c, st.RequiredSkill, Interval{s, s.Add(st.Duration)}); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Appointment statuses.
+const (
+	StatusConfirmed = "confirmed"
+	StatusCancelled = "cancelled"
+)
+
+// Appointment is a confirmed (or cancelled) booking.
+type Appointment struct {
+	ID             uuid.UUID
+	DealershipID   uuid.UUID
+	CustomerID     uuid.UUID
+	VehicleID      uuid.UUID
+	ServiceTypeID  uuid.UUID
+	TechnicianID   uuid.UUID
+	TechnicianName string
+	BayID          uuid.UUID
+	BayName        string
+	Slot           Interval
+	Status         string
+	IdempotencyKey string
+	CreatedAt      time.Time
+}
