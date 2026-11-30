@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
+	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
 	"github.com/hlaing-dev/keyloop-challenge/internal/httpapi"
 	"github.com/hlaing-dev/keyloop-challenge/internal/seed"
 )
@@ -24,9 +25,14 @@ func (okPinger) Ping(context.Context) error { return nil }
 
 func newServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	return newServerWith(t, seed.Memory())
+}
+
+func newServerWith(t *testing.T, store booking.Store) *httptest.Server {
+	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	m := httpapi.NewMetrics()
-	svc := booking.New(seed.Memory(),
+	svc := booking.New(store,
 		booking.WithClock(func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }),
 		booking.WithMetrics(m), booking.WithLogger(log))
 	ts := httptest.NewServer(httpapi.New(svc, okPinger{}, log, m))
@@ -223,5 +229,25 @@ func TestRequestIDAndOps(t *testing.T) {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("metrics missing %q", want)
 		}
+	}
+}
+
+// busyStore fails inserts as if the dealership lock timed out.
+type busyStore struct{ booking.Store }
+
+func (busyStore) InsertAppointment(context.Context, domain.Appointment) error {
+	return domain.ErrUnavailable
+}
+
+func TestBusyDealershipReturns503WithRetryAfter(t *testing.T) {
+	ts := newServerWith(t, busyStore{seed.Memory()})
+
+	resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"), nil)
+
+	if resp.StatusCode != http.StatusServiceUnavailable || errCode(body) != "dealership_busy" {
+		t.Errorf("got %d %q, want 503 dealership_busy", resp.StatusCode, errCode(body))
+	}
+	if resp.Header.Get("Retry-After") != "1" {
+		t.Errorf("Retry-After = %q, want 1", resp.Header.Get("Retry-After"))
 	}
 }

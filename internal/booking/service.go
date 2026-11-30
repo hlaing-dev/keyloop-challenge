@@ -157,6 +157,9 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment
 			s.metrics.BookingOutcome("conflict_retry")
 			s.log.WarnContext(ctx, "booking conflict, retrying", "attempt", attempt)
 			continue
+		case errors.Is(err, domain.ErrUnavailable):
+			s.metrics.BookingOutcome("unavailable")
+			return domain.Appointment{}, false, err
 		case errors.Is(err, domain.ErrVehicleAlreadyBooked):
 			s.metrics.BookingOutcome("vehicle_already_booked")
 			return domain.Appointment{}, false, err

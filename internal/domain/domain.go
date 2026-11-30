@@ -19,6 +19,7 @@ var (
 	ErrOutsideOpeningHours  = errors.New("requested time is outside the dealership's opening hours")
 	ErrStartInPast          = errors.New("requested start time is in the past")
 	ErrVehicleNotOwned      = errors.New("vehicle does not belong to the customer")
+	ErrUnavailable          = errors.New("the dealership is busy, try again shortly")
 	ErrVehicleAlreadyBooked = errors.New("vehicle already has a confirmed appointment overlapping the requested time")
 	ErrAlreadyCancelled     = errors.New("appointment is already cancelled")
 	ErrIdempotencyMismatch  = errors.New("idempotency key was already used with a different request")

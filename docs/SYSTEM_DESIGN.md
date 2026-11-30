@@ -76,7 +76,7 @@ ALTER TABLE appointment ADD CONSTRAINT no_vehicle_overlap
 | Method and path | Purpose | Success | Errors |
 |---|---|---|---|
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | List start times on that local date where a qualified technician and a bay are both free (30-minute grid). | 200 | 400, 404 |
-| `POST /v1/appointments` | Book: `{dealership_id, customer_id, vehicle_id, service_type_id, start_time}`. Optional `Idempotency-Key` header. | 201 + appointment | 400, 404, 409 `no_capacity` or `vehicle_already_booked`, 422 `outside_opening_hours` |
+| `POST /v1/appointments` | Book: `{dealership_id, customer_id, vehicle_id, service_type_id, start_time}`. Optional `Idempotency-Key` header. | 201 + appointment | 400, 404, 409 `no_capacity` or `vehicle_already_booked`, 422 `outside_opening_hours`, 503 `dealership_busy` |
 | `GET /v1/appointments/{id}` | Read a booking. | 200 | 404 |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources. | 200 | 404, 409 already cancelled |
 | `GET /healthz`, `GET /readyz` | Liveness, readiness (DB ping). | 200 | 503 |
@@ -115,7 +115,7 @@ Availability (`GET .../availability`) uses the same `pickResources` function, so
 | Signal | What | How |
 |---|---|---|
 | **Logs** | One structured JSON line per request: `request_id`, route pattern, status, `duration_ms`. Service logs carry the same `request_id` via a context-aware `slog` handler. Booking decisions log `appointment_id`, technician, bay, attempt count. No personal data (names, emails, VINs) in logs. | `slog` + middleware; `X-Request-ID` accepted or generated and echoed back. |
-| **Metrics** | `http_requests_total{route,method,status}`, `http_request_duration_seconds{route}` (histogram), `bookings_total{outcome}` with outcomes `confirmed`, `no_capacity`, `conflict_retry`, `vehicle_already_booked`, `outside_opening_hours`, `rejected`, `idempotent_replay`, `not_found`, `error`; Go runtime and process metrics. Planned: pgx pool stats. | Prometheus `/metrics`. |
+| **Metrics** | `http_requests_total{route,method,status}`, `http_request_duration_seconds{route}` (histogram), `bookings_total{outcome}` with outcomes `confirmed`, `no_capacity`, `conflict_retry`, `vehicle_already_booked`, `unavailable`, `outside_opening_hours`, `rejected`, `idempotent_replay`, `not_found`, `error`; Go runtime and process metrics. Planned: pgx pool stats. | Prometheus `/metrics`. |
 | **Tracing** | Design: OpenTelemetry spans for HTTP handler, booking use case and each SQL query, exported via OTLP to a collector (X-Ray / Tempo / Jaeger). Request ID becomes a span attribute so logs and traces join up. | Not implemented in the time box; middleware seam is in place. |
 | **Health** | `/healthz` (process up), `/readyz` (DB reachable) for load balancer and ECS/Kubernetes probes. | |
 | **Alerts (proposed)** | p95 booking latency > 300 ms for 5 min; 5xx rate > 1%; `no_capacity` ratio jump (business signal: dealership is overbooked); conflict retries spike (contention). | Grafana / CloudWatch alarms. |
@@ -126,7 +126,7 @@ Availability (`GET .../availability`) uses the same `pickResources` function, so
 - **Indexes**: GiST indexes from the exclusion constraints also serve the overlap queries. B-tree on `(dealership_id)` for bays and technicians.
 - **Partitioning path**: appointments are naturally partitioned by dealership and time. At large scale, partition `appointment` by month, or shard by dealership (no cross-dealership transactions exist).
 - **Read scaling**: availability is read-heavy. Could be served from a read replica or a short-TTL cache keyed by `(dealership, service_type, date)`, invalidated on book/cancel. Correctness is still enforced on write.
-- **Reliability**: graceful shutdown drains in-flight requests; DB pool with timeouts; idempotency key on `POST /appointments` makes client retries safe.
+- **Reliability**: graceful shutdown drains in-flight requests. Timeouts at every layer: HTTP server read/write timeouts, an 8-second deadline per request, and PostgreSQL `statement_timeout` (5 s) and `lock_timeout` (2 s) on every connection. If a writer stalls while holding a dealership's lock, other bookings for that dealership give up after 2 seconds with `503 dealership_busy` and `Retry-After`, instead of queueing forever; other dealerships are unaffected. The idempotency key on `POST /appointments` makes those client retries safe.
 - **Single points of failure**: the database. Production: Multi-AZ RDS/Aurora with automated backups and PITR.
 - **Security (production)**: OIDC/JWT at the gateway, dealership-scoped authorisation, TLS everywhere, secrets in AWS Secrets Manager, least-privilege IAM, parameterised queries only (no string-built SQL), SAST/SCA/secret scanning in CI. Customer data (names, emails, VINs) is personal data and is kept out of logs.
 

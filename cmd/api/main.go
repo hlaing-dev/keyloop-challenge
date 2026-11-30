@@ -46,6 +46,7 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	cfg.MaxConns = 20
+	postgres.Configure(cfg)
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return err

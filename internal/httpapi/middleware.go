@@ -51,6 +51,9 @@ func (m *Metrics) Handler() http.Handler { return promhttp.HandlerFor(m.reg, pro
 
 type ctxKey struct{}
 
+// RequestTimeout bounds the work done for one request.
+const RequestTimeout = 8 * time.Second
+
 // RequestID returns the request ID stored in ctx, if any.
 func RequestID(ctx context.Context) string {
 	id, _ := ctx.Value(ctxKey{}).(string)
@@ -80,7 +83,10 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			id = uuid.NewString()
 		}
 		w.Header().Set("X-Request-ID", id)
-		ctx := context.WithValue(r.Context(), ctxKey{}, id)
+		// Every request has a deadline, so a slow database cannot hold a
+		// handler (and its connection) forever. Below the server WriteTimeout.
+		ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), ctxKey{}, id), RequestTimeout)
+		defer cancel()
 		r = r.WithContext(ctx)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 

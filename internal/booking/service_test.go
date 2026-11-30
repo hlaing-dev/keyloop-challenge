@@ -334,3 +334,31 @@ func TestAvailability(t *testing.T) {
 		t.Errorf("first/last = %v/%v, want 08:00/17:00", starts[0], starts[len(starts)-1])
 	}
 }
+
+// unavailableStore fails every insert as if the dealership lock timed out.
+type unavailableStore struct {
+	booking.Store
+	inserts atomic.Int32
+}
+
+func (s *unavailableStore) InsertAppointment(context.Context, domain.Appointment) error {
+	s.inserts.Add(1)
+	return domain.ErrUnavailable
+}
+
+func TestBook_LockTimeoutIsNotRetried(t *testing.T) {
+	store := &unavailableStore{Store: seed.Memory()}
+	svc, m := newService(t, store)
+
+	_, _, err := svc.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
+
+	if !errors.Is(err, domain.ErrUnavailable) {
+		t.Errorf("err = %v, want ErrUnavailable", err)
+	}
+	if got := store.inserts.Load(); got != 1 {
+		t.Errorf("insert attempts = %d, want 1 (retrying would pile up on the lock)", got)
+	}
+	if got := m.get("unavailable"); got != 1 {
+		t.Errorf("unavailable outcome = %d, want 1", got)
+	}
+}

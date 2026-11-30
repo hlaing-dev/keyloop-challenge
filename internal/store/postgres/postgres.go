@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,10 +23,25 @@ const (
 	sqlStateExclusionViolation = "23P01"
 	sqlStateUniqueViolation    = "23505"
 	sqlStateDeadlock           = "40P01"
+	sqlStateLockNotAvailable   = "55P03" // lock_timeout expired
 	idempotencyConstraint      = "appointment_idempotency_key_key"
 	vehicleOverlapConstraint   = "no_vehicle_overlap"
 	migrationLockID            = 7_240_001 // arbitrary, app-wide advisory lock key
 )
+
+// Server-side limits, so one stuck writer cannot block a dealership: a booking
+// waits at most LockTimeout for the per-dealership advisory lock, and no
+// statement runs longer than StatementTimeout.
+const (
+	LockTimeout      = 2 * time.Second
+	StatementTimeout = 5 * time.Second
+)
+
+// Configure applies the timeouts to every connection the pool opens.
+func Configure(cfg *pgxpool.Config) {
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = strconv.FormatInt(LockTimeout.Milliseconds(), 10)
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(StatementTimeout.Milliseconds(), 10)
+}
 
 // Store implements booking.Store.
 type Store struct {
@@ -232,6 +248,10 @@ func (s *Store) InsertAppointment(ctx context.Context, a domain.Appointment) err
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch {
+		case pgErr.Code == sqlStateLockNotAvailable:
+			// Another writer held the dealership lock past LockTimeout. Waiting
+			// longer or retrying here would pile up requests: let the client retry.
+			return domain.ErrUnavailable
 		case pgErr.Code == sqlStateDeadlock:
 			// Defence in depth (e.g. a writer that bypasses the lock): retryable.
 			return fmt.Errorf("%w: deadlock", domain.ErrConflict)

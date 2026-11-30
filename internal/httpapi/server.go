@@ -233,6 +233,11 @@ func (s *Server) writeDomainError(w http.ResponseWriter, r *http.Request, err er
 		status int
 		code   string
 	}
+	if errors.Is(err, domain.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "dealership_busy", domain.ErrUnavailable.Error())
+		return
+	}
 	for _, m := range []mapping{
 		{domain.ErrNotFound, http.StatusNotFound, "not_found"},
 		{domain.ErrNoCapacity, http.StatusConflict, "no_capacity"},

@@ -53,7 +53,7 @@ Postgres tests run only when `TEST_DATABASE_URL` is set, so `go test ./...` work
 | Method and path | Purpose |
 |---|---|
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | Bookable start times (30-minute grid) for that local date |
-| `POST /v1/appointments` | Book. `201` with the assigned technician and bay, `409 no_capacity` or `409 vehicle_already_booked`, `422` rule violations. Optional `Idempotency-Key` header. |
+| `POST /v1/appointments` | Book. `201` with the assigned technician and bay, `409 no_capacity` or `409 vehicle_already_booked`, `422` rule violations, `503 dealership_busy` (retry after a second). Optional `Idempotency-Key` header. |
 | `GET /v1/appointments/{id}` | Read a booking |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources |
 | `GET /healthz`, `/readyz`, `/metrics` | Liveness, readiness (DB ping), Prometheus |

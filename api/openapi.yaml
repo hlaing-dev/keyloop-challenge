@@ -88,6 +88,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: 'dealership_busy: another booking held the dealership lock too long; retry (same Idempotency-Key is safe)'
+          headers:
+            Retry-After: { schema: { type: integer, example: 1 } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /v1/appointments/{id}:
     get:
@@ -222,7 +229,7 @@ components:
               type: string
               enum: [invalid_json, validation_failed, not_found, no_capacity, already_cancelled, vehicle_already_booked,
                      outside_opening_hours, start_in_past, vehicle_not_owned_by_customer,
-                     idempotency_key_reused, not_ready, internal]
+                     idempotency_key_reused, dealership_busy, not_ready, internal]
             message: { type: string }
             fields:
               type: object

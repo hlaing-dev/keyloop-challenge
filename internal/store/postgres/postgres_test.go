@@ -37,7 +37,12 @@ func TestMain(m *testing.M) {
 	}
 	ctx := context.Background()
 	var err error
-	if pool, err = pgxpool.New(ctx, url); err != nil {
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		panic(err)
+	}
+	postgres.Configure(cfg) // same lock and statement timeouts as production
+	if pool, err = pgxpool.NewWithConfig(ctx, cfg); err != nil {
 		panic(err)
 	}
 	// Fresh schema for every run.
@@ -373,5 +378,31 @@ func TestConcurrentIdempotentRequests(t *testing.T) {
 	}
 	if len(seen) != 1 {
 		t.Errorf("got %d distinct appointments for one idempotency key, want 1", len(seen))
+	}
+}
+
+// A writer that stalls while holding the dealership lock must not block other
+// bookings forever: they give up after LockTimeout with ErrUnavailable.
+func TestStuckWriterTimesOutInsteadOfBlocking(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, seed.Dealership); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	err = store.InsertAppointment(ctx, appt(seed.TechAlice, seed.Bay1, mon(10, 0), mon(11, 0)))
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if elapsed < postgres.LockTimeout || elapsed > postgres.LockTimeout+2*time.Second {
+		t.Errorf("gave up after %v, want about %v", elapsed, postgres.LockTimeout)
 	}
 }
