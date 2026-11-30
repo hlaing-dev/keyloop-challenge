@@ -1,6 +1,6 @@
 # AI Collaboration Log
 
-How I directed the AI agent (Claude Code) on this project and how I checked its work, in the order it happened.
+How I directed the AI agent (Claude Code) on this project and how I checked its work, in the order it happened. The work was done in one intensive session; the git commits were organised into logical layers afterwards, so this log, not the commit timestamps, records the order of events.
 
 Format: **What I asked or decided** -> **What came back** -> **What I changed** -> **How I verified**.
 
@@ -28,6 +28,12 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 ## Bug found by the real-database test (most important entry)
 
 - **What happened:** all in-memory tests passed, including a 20-goroutine race test. The same race against real PostgreSQL (25 parallel bookings for one slot) failed: one booking confirmed instead of two, and the rest returned `ERROR: deadlock detected (SQLSTATE 40P01)`.
+- **Evidence:** the failing run, excerpted (24 identical deadlock lines shortened to one; the module was later renamed):
+  ```
+  postgres_test.go:242: unexpected error: ERROR: deadlock detected (SQLSTATE 40P01)
+  postgres_test.go:250: confirmed = 1, want 2 (two general technicians, two bays)
+  FAIL  .../internal/store/postgres  24.756s
+  ```
 - **Root cause:** two concurrent inserts that clash on *both* exclusion constraints (same technician and same bay) each wait for the other's uncommitted row, so PostgreSQL aborts one as a deadlock. The in-memory store uses one mutex, so it could never show this.
 - **Options weighed:** (a) treat 40P01 as a retryable conflict only: works, but wastes retries under contention so capacity can go unused; (b) `SERIALIZABLE`: same problem, opaque retries; (c) serialize only the INSERT per dealership with `pg_advisory_xact_lock`, keep reads lock-free. Chose (c), plus (a) as defence in depth.
 - **Verified:** concurrency tests run 10 times in a row with `-race`, all green; a SQL self-join in the test asserts zero overlapping confirmed rows.
@@ -54,6 +60,10 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Most important finding:** one vehicle could be booked into two overlapping appointments (for example in Bay 1 and Bay 2 at the same time). The technician and bay rules did not cover the car itself.
 - **Fix:** a third exclusion constraint, `no_vehicle_overlap` (migration 003), mapped to a non-retryable `409 vehicle_already_booked`, since picking another technician or bay cannot help. The in-memory store mirrors the rule.
 - **Verified:** new tests at service, HTTP and PostgreSQL level, including a concurrent same-vehicle race; the existing races now give each request its own car so they still exercise technicians and bays. Full suite against PostgreSQL, race tests repeated 10 times, and the demo script re-run on a fresh Docker stack.
+
+- **Second finding:** the design document claimed "DB pool with timeouts", but none were set, so a writer stalled while holding a dealership's advisory lock would block every booking there.
+- **Fix:** PostgreSQL `lock_timeout` (2 s) and `statement_timeout` (5 s) on every connection, an 8-second deadline per request, and `503 dealership_busy` with `Retry-After` (not retried by the service, to avoid piling up on the lock). The design document now states exactly this.
+- **Verified:** a PostgreSQL test holds the dealership lock in another transaction and asserts the booking gives up after about 2 seconds with the right error; breaking the error mapping on purpose makes it fail.
 
 ## End-to-end verification
 
