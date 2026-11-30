@@ -1,0 +1,27 @@
+sequenceDiagram
+    participant C as Client
+    participant H as HTTP layer
+    participant B as Booking service
+    participant DB as PostgreSQL
+
+    C->>H: POST /v1/appointments
+    H->>H: validate JSON, parse start_time (RFC 3339)
+    H->>B: Book(cmd)
+    B->>DB: load dealership, service type, vehicle (owner check)
+    B->>B: end = start + duration, check opening hours (dealer TZ)
+    loop up to 3 attempts
+        B->>DB: read technicians + bays at dealership,<br/>with confirmed slots overlapping [start,end) (no lock)
+        B->>B: PickResources (deterministic: first free by name)
+        alt nothing free
+            B-->>H: ErrNoCapacity (409)
+        end
+        B->>DB: BEGIN, pg_advisory_xact_lock(dealership)
+        B->>DB: INSERT appointment (status confirmed)
+        alt exclusion violation 23P01 (lost a race)
+            DB-->>B: ROLLBACK, re-read and pick next free pair
+        else ok
+            B->>DB: COMMIT (releases lock)
+        end
+    end
+    B-->>H: Appointment
+    H-->>C: 201 Created

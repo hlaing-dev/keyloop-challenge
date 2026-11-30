@@ -1,0 +1,22 @@
+flowchart LR
+    subgraph Clients
+        UI[Dealer portal / call-centre UI<br/>stubbed: OpenAPI + cURL]
+    end
+
+    subgraph Scheduler["scheduler-api (Go, stateless, N replicas)"]
+        H[HTTP layer<br/>routing, validation, errors]
+        S[Booking service<br/>use cases + allocation policy]
+        D[Domain<br/>intervals, opening hours, rules]
+        R[Repository<br/>pgx, SQL]
+        O[Observability<br/>slog, Prometheus, request IDs]
+    end
+
+    DB[(PostgreSQL<br/>EXCLUDE constraints<br/>tstzrange + GiST)]
+    P[Prometheus / Grafana]
+
+    UI -->|REST JSON| H
+    H --> S
+    S --> D
+    S --> R
+    R -->|SQL| DB
+    O -.->|/metrics| P

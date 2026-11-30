@@ -1,0 +1,17 @@
+erDiagram
+    DEALERSHIP ||--o{ SERVICE_BAY : has
+    DEALERSHIP ||--o{ TECHNICIAN : employs
+    CUSTOMER ||--o{ VEHICLE : owns
+    SERVICE_TYPE ||--o{ APPOINTMENT : "is booked as"
+    DEALERSHIP ||--o{ APPOINTMENT : hosts
+    VEHICLE ||--o{ APPOINTMENT : "is serviced in"
+    TECHNICIAN ||--o{ APPOINTMENT : "works"
+    SERVICE_BAY ||--o{ APPOINTMENT : "is used by"
+
+    DEALERSHIP { uuid id text name text timezone time opens_at time closes_at }
+    SERVICE_BAY { uuid id uuid dealership_id text name }
+    TECHNICIAN { uuid id uuid dealership_id text name text_array skills }
+    SERVICE_TYPE { uuid id text name int duration_minutes text required_skill }
+    CUSTOMER { uuid id text name text email }
+    VEHICLE { uuid id uuid customer_id text vin text make text model }
+    APPOINTMENT { uuid id uuid dealership_id uuid customer_id uuid vehicle_id uuid service_type_id uuid technician_id uuid bay_id tstzrange slot text status timestamptz created_at }
