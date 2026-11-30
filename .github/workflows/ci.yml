@@ -1,0 +1,34 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: scheduler
+          POSTGRES_PASSWORD: scheduler
+          POSTGRES_DB: scheduler_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U scheduler" --health-interval 2s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Lint
+        run: make lint
+      - name: Test (unit + PostgreSQL integration, race detector)
+        env:
+          TEST_DATABASE_URL: postgres://scheduler:scheduler@localhost:5432/scheduler_test?sslmode=disable
+        run: go test -race -count=1 ./...
+      - name: Vulnerability scan (SCA)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

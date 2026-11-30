@@ -1,0 +1,229 @@
+openapi: 3.0.3
+info:
+  title: Unified Service Scheduler API
+  version: 1.0.0
+  description: |
+    Books dealership service appointments. A booking succeeds only when a
+    qualified technician and a service bay are both free for the whole
+    service duration. Times are RFC 3339; responses are always UTC.
+    Intervals are half-open [start, end): back-to-back bookings do not clash.
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: appointments
+  - name: availability
+  - name: operations
+
+paths:
+  /v1/dealerships/{id}/availability:
+    get:
+      tags: [availability]
+      summary: List bookable start times on a local date
+      description: |
+        Start times on a 30-minute grid from opening time where the whole
+        service fits inside opening hours and a qualified technician and a
+        bay are both free. Advisory: the booking call is the source of truth.
+      parameters:
+        - $ref: '#/components/parameters/DealershipId'
+        - name: service_type_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: date
+          in: query
+          required: true
+          description: Calendar date in the dealership's local time zone.
+          schema: { type: string, format: date, example: '2030-01-07' }
+      responses:
+        '200':
+          description: Available start times
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Availability' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/appointments:
+    post:
+      tags: [appointments]
+      summary: Book a service appointment
+      description: |
+        Checks availability and books atomically. The system chooses the
+        technician and bay. Send an Idempotency-Key to make retries safe.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Client-generated key (max 128 chars). A repeat with the same body returns the original appointment.
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookRequest' }
+            example:
+              dealership_id: d1000000-0000-0000-0000-000000000001
+              customer_id: c1000000-0000-0000-0000-000000000001
+              vehicle_id: f1000000-0000-0000-0000-000000000001
+              service_type_id: a1000000-0000-0000-0000-000000000001
+              start_time: '2030-01-07T10:00:00Z'
+      responses:
+        '201':
+          description: Appointment confirmed (or replayed for a repeated Idempotency-Key)
+          headers:
+            Location: { schema: { type: string } }
+            Idempotent-Replayed: { schema: { type: string, enum: ['true'] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: 'no_capacity: no qualified technician and bay are both free'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: 'Business rule violated: outside_opening_hours, start_in_past, vehicle_not_owned_by_customer, idempotency_key_reused'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /v1/appointments/{id}:
+    get:
+      tags: [appointments]
+      summary: Get an appointment
+      parameters:
+        - $ref: '#/components/parameters/AppointmentId'
+      responses:
+        '200':
+          description: The appointment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/appointments/{id}/cancel:
+    post:
+      tags: [appointments]
+      summary: Cancel an appointment and release its technician and bay
+      parameters:
+        - $ref: '#/components/parameters/AppointmentId'
+      responses:
+        '200':
+          description: Cancelled appointment
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: already_cancelled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /healthz:
+    get:
+      tags: [operations]
+      summary: Liveness
+      responses:
+        '200': { description: Process is up }
+  /readyz:
+    get:
+      tags: [operations]
+      summary: Readiness (database reachable)
+      responses:
+        '200': { description: Ready }
+        '503': { description: Database unreachable }
+  /metrics:
+    get:
+      tags: [operations]
+      summary: Prometheus metrics
+      responses:
+        '200': { description: Prometheus text format }
+
+components:
+  parameters:
+    DealershipId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    AppointmentId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest:
+      description: 'invalid_json or validation_failed (see fields)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: not_found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    BookRequest:
+      type: object
+      additionalProperties: false
+      required: [dealership_id, customer_id, vehicle_id, service_type_id, start_time]
+      properties:
+        dealership_id: { type: string, format: uuid }
+        customer_id: { type: string, format: uuid }
+        vehicle_id: { type: string, format: uuid, description: Must belong to the customer. }
+        service_type_id: { type: string, format: uuid }
+        start_time: { type: string, format: date-time }
+
+    Resource:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+
+    Appointment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [confirmed, cancelled] }
+        dealership_id: { type: string, format: uuid }
+        customer_id: { type: string, format: uuid }
+        vehicle_id: { type: string, format: uuid }
+        service_type_id: { type: string, format: uuid }
+        technician: { $ref: '#/components/schemas/Resource' }
+        service_bay: { $ref: '#/components/schemas/Resource' }
+        start_time: { type: string, format: date-time }
+        end_time: { type: string, format: date-time, description: start_time + service duration (exclusive). }
+        created_at: { type: string, format: date-time }
+
+    Availability:
+      type: object
+      properties:
+        dealership_id: { type: string, format: uuid }
+        service_type_id: { type: string, format: uuid }
+        date: { type: string, format: date }
+        available_start_times:
+          type: array
+          items: { type: string, format: date-time }
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [invalid_json, validation_failed, not_found, no_capacity, already_cancelled,
+                     outside_opening_hours, start_in_past, vehicle_not_owned_by_customer,
+                     idempotency_key_reused, not_ready, internal]
+            message: { type: string }
+            fields:
+              type: object
+              additionalProperties: { type: string }
