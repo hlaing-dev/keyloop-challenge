@@ -7,7 +7,7 @@ flowchart LR
         H[HTTP layer<br/>routing, validation, errors]
         S[Booking service<br/>use cases + allocation policy]
         D[Domain<br/>intervals, opening hours, rules]
-        R[Repository<br/>pgx, SQL]
+        R[Store adapter<br/>pgx, SQL, per-dealership lock]
         O[Observability<br/>slog, Prometheus, request IDs]
     end
 

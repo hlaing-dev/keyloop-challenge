@@ -14,4 +14,4 @@ erDiagram
     SERVICE_TYPE { uuid id text name int duration_minutes text required_skill }
     CUSTOMER { uuid id text name text email }
     VEHICLE { uuid id uuid customer_id text vin text make text model }
-    APPOINTMENT { uuid id uuid dealership_id uuid customer_id uuid vehicle_id uuid service_type_id uuid technician_id uuid bay_id tstzrange slot text status timestamptz created_at }
+    APPOINTMENT { uuid id uuid dealership_id uuid customer_id uuid vehicle_id uuid service_type_id uuid technician_id uuid bay_id tstzrange slot text status text idempotency_key timestamptz created_at }

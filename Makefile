@@ -5,7 +5,7 @@ TEST_DB_URL ?= postgres://scheduler:scheduler@localhost:5433/scheduler_test?sslm
 ## run: start Postgres + API in Docker (http://localhost:8080)
 run:
 	docker compose up --build -d --wait
-	@echo "API on http://localhost:8080  (logs: docker compose logs -f api)"
+	@echo "API on http://localhost:$${API_PORT:-8080}  (logs: docker compose logs -f api)"
 
 ## test: unit tests (domain, service, HTTP). No Docker needed.
 test:

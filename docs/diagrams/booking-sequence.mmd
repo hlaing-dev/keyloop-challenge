@@ -12,7 +12,7 @@ sequenceDiagram
     B->>B: end = start + duration, check opening hours (dealer TZ)
     B->>B: wait for a writer slot (max 4 per dealership, in memory)
     B->>DB: BEGIN, pg_advisory_xact_lock(dealership)
-    alt no slot or lock within 2 s
+    alt no writer slot within 2 s, or no lock within 2 s more
         B-->>H: ErrUnavailable (503 + Retry-After)
     end
     Note over B,DB: inside the lock: no other booking for this<br/>dealership can commit, so every read is current

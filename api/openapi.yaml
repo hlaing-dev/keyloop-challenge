@@ -42,6 +42,8 @@ paths:
               schema: { $ref: '#/components/schemas/Availability' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
 
   /v1/appointments:
     post:
@@ -91,12 +93,13 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: 'temporarily_unavailable: the booking could not start within 2 seconds, or a statement ran past 5 seconds (capacity may still be free); retry after Retry-After seconds (same Idempotency-Key is safe)'
+          description: 'temporarily_unavailable: no writer slot within 2 seconds, the dealership lock not free within 2 more, or a statement ran past 5 seconds (capacity may still be free); retry after Retry-After seconds (same Idempotency-Key is safe)'
           headers:
             Retry-After: { schema: { type: integer, example: 1 } }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/Internal' }
 
   /v1/appointments/{id}:
     get:
@@ -112,6 +115,8 @@ paths:
               schema: { $ref: '#/components/schemas/Appointment' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
 
   /v1/appointments/{id}/cancel:
     post:
@@ -125,12 +130,15 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: already_cancelled
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
 
   /healthz:
     get:
@@ -168,6 +176,18 @@ components:
   responses:
     BadRequest:
       description: 'invalid_json or validation_failed (see fields)'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: 'temporarily_unavailable: the service is busy or a database statement timed out; retry after Retry-After seconds'
+      headers:
+        Retry-After: { schema: { type: integer, example: 1 } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Internal:
+      description: 'internal: unexpected error; the details are in the server log, not in the response'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

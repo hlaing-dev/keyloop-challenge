@@ -1,6 +1,6 @@
 # AI Collaboration Log
 
-How I directed the AI agent (Claude Code) on this project and how I checked its work, in the order it happened. The work was done in one intensive session; the git commits were organised into logical layers afterwards, so this log, not the commit timestamps, records the order of events.
+How I directed the AI agent (Claude Code) on this project and how I checked its work, in the order it happened. The first six commits were reorganised into logical layers after the initial build, which is why they share one timestamp; later commits follow the order of the work. This log, not the commit timestamps, records the order of events.
 
 Format: **What I asked or decided** -> **What came back** -> **What I changed** -> **How I verified**.
 
@@ -14,7 +14,7 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 ## Requirements and design
 
 - **Asked:** list every ambiguous requirement with a proposed assumption, before any design.
-- **Came back:** nine assumptions (skills-based qualification, any bay fits any job, opening hours without rosters, half-open intervals, UTC storage with dealership time zones, system chooses the resources, and others).
+- **Came back:** nine assumptions, A1 to A9 (A10 to A12 were added later from review findings) (skills-based qualification, any bay fits any job, opening hours without rosters, half-open intervals, UTC storage with dealership time zones, system chooses the resources, and others).
 - **Decided:** I reviewed the list and kept it as section 2 of the design document.
 - **Asked:** the design document: architecture, components, data flow, technology choices, observability. And a comparison of ways to prevent double booking: application check, `SELECT ... FOR UPDATE`, `SERIALIZABLE`, exclusion constraints.
 - **Decided:** exclusion constraints with bounded optimistic retries (later replaced by reading inside a per-dealership lock, see below); idempotency keys on booking; a cancel endpoint so capacity can be released. Rosters, notifications and a UI stay out of scope.
@@ -96,8 +96,8 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
   - Test-only code moved out of production packages; the PostgreSQL tests refuse a database whose name does not end in `_test`, and show as skipped without one; added a spring-forward DST test.
 - **My own comments were wrong:** two of my code comments claimed a cross-dealership deadlock on one vehicle could happen. It cannot: each transaction makes one insert under one lock, so there is no lock cycle. I corrected the comments and the design document.
 - **Where I disagreed:** it suggested dropping `appointment_vehicle_idx` as redundant. I kept it: the GiST index only covers confirmed rows, and the foreign key check needs all rows.
-- **Verified:** full suite against PostgreSQL with `-race`, concurrency tests repeated 10 times, staticcheck and govulncheck clean, demo script and the live race re-run on a fresh Docker stack. Coverage 89.2%.
+- **Verified:** full suite against PostgreSQL with `-race`, concurrency tests repeated 10 times, staticcheck and govulncheck clean, demo script and the live race re-run on a fresh Docker stack. Coverage 89.7% of statements in `internal/...`, including PostgreSQL.
 
 ## End-to-end verification
 
-- `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: about 88% of statements in `internal/...`.
+- `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: 89.7% of statements in `internal/...` (after the fixes below and above).

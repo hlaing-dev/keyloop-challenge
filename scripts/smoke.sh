@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end walkthrough against a running API (make run). Also the demo script
-# for the video. Uses a far-future date so it never hits "start_in_past".
+# End-to-end walkthrough against a running API (make run): every booking rule,
+# step by step. Uses a far-future date so it never hits "start_in_past". The
+# data is fixed, so reset it first (docker compose down -v) to rerun it.
 # Requires: curl, jq.
 set -euo pipefail
 
@@ -25,6 +26,8 @@ book() { # customer vehicle service start [idempotency-key]
 }
 
 step "Health"
+# The container is up before migrations finish, so wait (up to 30 s) for readiness.
+for _ in $(seq 30); do curl -sf "$API/readyz" >/dev/null && break; sleep 1; done
 curl -sf "$API/readyz" || { echo "API not reachable at $API (start it with: make run)"; exit 1; }; echo
 
 step "Availability for an oil change on $DATE (first 5 slots)"
