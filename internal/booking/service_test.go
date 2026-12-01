@@ -3,6 +3,7 @@ package booking_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -156,8 +157,8 @@ func TestBook_SameVehicleCannotOverlap(t *testing.T) {
 	if got := m.get("vehicle_already_booked"); got != 1 {
 		t.Errorf("vehicle_already_booked = %d, want 1", got)
 	}
-	if got := m.get("conflict_retry"); got != 0 {
-		t.Errorf("conflict_retry = %d, want 0 (a vehicle clash is not retryable)", got)
+	if got := m.get("conflict"); got != 0 {
+		t.Errorf("conflict = %d, want 0 (a vehicle clash is its own error)", got)
 	}
 	// Back to back with the same car is fine (half-open intervals).
 	mustBook(t, svc, cmd(seed.OilChange, mon(11, 0)))
@@ -212,51 +213,49 @@ func TestCancel_FreesCapacity(t *testing.T) {
 	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0)))
 }
 
-func TestBook_RetriesWithNextResourceAfterLosingARace(t *testing.T) {
+// Allocation reads capacity inside the store's lock, so a booking committed
+// just before always moves the next request on to the next free pair.
+func TestBook_AllocationSeesPreviousBooking(t *testing.T) {
 	store := seed.Memory()
-	// Simulate another request committing Alice + Bay 1 between our read
-	// and our insert.
-	store.BeforeInsert = func(s *memory.Store, a domain.Appointment) {
-		rival := a
-		rival.ID = uuid.New()
-		rival.CustomerID, rival.VehicleID = seed.CustomerTom, seed.VehicleTom
-		rival.IdempotencyKey = ""
-		s.PutAppointmentUnlocked(rival)
-	}
-	svc, m := newService(t, store)
-
-	a := mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
-
-	if a.TechnicianID != seed.TechBen || a.BayID != seed.Bay2 {
-		t.Errorf("got %s/%s, want Ben/Bay 2 after retry", a.TechnicianName, a.BayName)
-	}
-	if got := m.get("conflict_retry"); got != 1 {
-		t.Errorf("conflict_retry = %d, want 1", got)
-	}
-}
-
-// alwaysConflict wraps a store and fails every insert with ErrConflict.
-type alwaysConflict struct {
-	booking.Store
-	inserts atomic.Int32
-}
-
-func (s *alwaysConflict) InsertAppointment(context.Context, domain.Appointment) error {
-	s.inserts.Add(1)
-	return domain.ErrConflict
-}
-
-func TestBook_RetriesAreBounded(t *testing.T) {
-	store := &alwaysConflict{Store: seed.Memory()}
 	svc, _ := newService(t, store)
+	mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+
+	b := mustBook(t, svc, tomCmd(seed.OilChange, mon(10, 0)))
+
+	if b.TechnicianID != seed.TechBen || b.BayID != seed.Bay2 {
+		t.Errorf("got %s/%s, want Ben/Bay 2", b.TechnicianName, b.BayName)
+	}
+}
+
+// conflictStore fails every reservation with ErrConflict, which the lock makes
+// impossible for same-dealership bookings but which a cross-dealership
+// deadlock on one vehicle could still produce.
+type conflictStore struct {
+	booking.Store
+	calls atomic.Int32
+}
+
+func (s *conflictStore) Reserve(context.Context, uuid.UUID, domain.Interval,
+	func(domain.Capacity) (domain.Appointment, error),
+) (domain.Appointment, error) {
+	s.calls.Add(1)
+	return domain.Appointment{}, domain.ErrConflict
+}
+
+func TestBook_ConflictIsReportedAsBusyNotNoCapacity(t *testing.T) {
+	store := &conflictStore{Store: seed.Memory()}
+	svc, m := newService(t, store)
 
 	_, _, err := svc.Book(context.Background(), cmd(seed.OilChange, mon(10, 0)))
 
-	if !errors.Is(err, domain.ErrNoCapacity) {
-		t.Errorf("err = %v, want ErrNoCapacity", err)
+	if !errors.Is(err, domain.ErrUnavailable) || errors.Is(err, domain.ErrNoCapacity) {
+		t.Errorf("err = %v, want ErrUnavailable (capacity may still be free)", err)
 	}
-	if got := store.inserts.Load(); got != 3 {
-		t.Errorf("insert attempts = %d, want 3", got)
+	if got := store.calls.Load(); got != 1 {
+		t.Errorf("reserve calls = %d, want 1 (no server-side retry loop)", got)
+	}
+	if got := m.get("conflict"); got != 1 {
+		t.Errorf("conflict outcome = %d, want 1", got)
 	}
 }
 
@@ -312,6 +311,51 @@ func TestBook_ConcurrentRequestsNeverDoubleBook(t *testing.T) {
 	}
 }
 
+// Same burst as the PostgreSQL test, against the in-memory store: 10
+// technicians and 10 bays, 25 requests for one slot, one car each.
+func TestBook_BurstUsesEveryFreeTechnicianAndBay(t *testing.T) {
+	store := seed.Memory()
+	const resources, n = 10, 25
+	large := uuid.New()
+	store.AddDealership(domain.Dealership{
+		ID: large, Name: "Large", Location: time.UTC,
+		Opens: domain.NewClockTime(8, 0), Closes: domain.NewClockTime(18, 0),
+	})
+	for i := range resources {
+		store.AddTechnician(large, domain.Technician{Resource: domain.Resource{ID: uuid.New(), Name: fmt.Sprintf("Tech %02d", i)}, Skills: []string{"general"}})
+		store.AddBay(large, domain.Resource{ID: uuid.New(), Name: fmt.Sprintf("Bay %02d", i)})
+	}
+	svc, _ := newService(t, store)
+
+	var ok, full atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range n {
+		c := withOwnVehicle(store, seed.OilChange, mon(10, 0))
+		c.DealershipID = large
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, err := svc.Book(context.Background(), c)
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, domain.ErrNoCapacity):
+				full.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if ok.Load() != resources || full.Load() != n-resources {
+		t.Errorf("confirmed=%d no_capacity=%d, want %d and %d (free technicians and bays were left unused)",
+			ok.Load(), full.Load(), resources, n-resources)
+	}
+}
+
 func TestAvailability(t *testing.T) {
 	svc, _ := newService(t, seed.Memory())
 	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0))) // Alice 10:00-10:45
@@ -335,15 +379,17 @@ func TestAvailability(t *testing.T) {
 	}
 }
 
-// unavailableStore fails every insert as if the dealership lock timed out.
+// unavailableStore fails every reservation as if the dealership lock timed out.
 type unavailableStore struct {
 	booking.Store
 	inserts atomic.Int32
 }
 
-func (s *unavailableStore) InsertAppointment(context.Context, domain.Appointment) error {
+func (s *unavailableStore) Reserve(context.Context, uuid.UUID, domain.Interval,
+	func(domain.Capacity) (domain.Appointment, error),
+) (domain.Appointment, error) {
 	s.inserts.Add(1)
-	return domain.ErrUnavailable
+	return domain.Appointment{}, domain.ErrUnavailable
 }
 
 func TestBook_LockTimeoutIsNotRetried(t *testing.T) {
@@ -356,7 +402,7 @@ func TestBook_LockTimeoutIsNotRetried(t *testing.T) {
 		t.Errorf("err = %v, want ErrUnavailable", err)
 	}
 	if got := store.inserts.Load(); got != 1 {
-		t.Errorf("insert attempts = %d, want 1 (retrying would pile up on the lock)", got)
+		t.Errorf("reserve calls = %d, want 1 (retrying would pile up on the lock)", got)
 	}
 	if got := m.get("unavailable"); got != 1 {
 		t.Errorf("unavailable outcome = %d, want 1", got)

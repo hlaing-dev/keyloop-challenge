@@ -232,11 +232,13 @@ func TestRequestIDAndOps(t *testing.T) {
 	}
 }
 
-// busyStore fails inserts as if the dealership lock timed out.
+// busyStore fails reservations as if the dealership lock timed out.
 type busyStore struct{ booking.Store }
 
-func (busyStore) InsertAppointment(context.Context, domain.Appointment) error {
-	return domain.ErrUnavailable
+func (busyStore) Reserve(context.Context, uuid.UUID, domain.Interval,
+	func(domain.Capacity) (domain.Appointment, error),
+) (domain.Appointment, error) {
+	return domain.Appointment{}, domain.ErrUnavailable
 }
 
 func TestBusyDealershipReturns503WithRetryAfter(t *testing.T) {

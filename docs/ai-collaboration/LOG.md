@@ -17,7 +17,7 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Came back:** nine assumptions (skills-based qualification, any bay fits any job, opening hours without rosters, half-open intervals, UTC storage with dealership time zones, system chooses the resources, and others).
 - **Decided:** I reviewed the list and kept it as section 2 of the design document.
 - **Asked:** the design document: architecture, components, data flow, technology choices, observability. And a comparison of ways to prevent double booking: application check, `SELECT ... FOR UPDATE`, `SERIALIZABLE`, exclusion constraints.
-- **Decided:** exclusion constraints with bounded optimistic retries; idempotency keys on booking; a cancel endpoint so capacity can be released. Rosters, notifications and a UI stay out of scope.
+- **Decided:** exclusion constraints with bounded optimistic retries (later replaced by reading inside a per-dealership lock, see below); idempotency keys on booking; a cancel endpoint so capacity can be released. Rosters, notifications and a UI stay out of scope.
 - **Gate:** I approved the design before any code was written.
 
 ## Build order
@@ -35,7 +35,7 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
   FAIL  .../internal/store/postgres  24.756s
   ```
 - **Root cause:** two concurrent inserts that clash on *both* exclusion constraints (same technician and same bay) each wait for the other's uncommitted row, so PostgreSQL aborts one as a deadlock. The in-memory store uses one mutex, so it could never show this.
-- **Options weighed:** (a) treat 40P01 as a retryable conflict only: works, but wastes retries under contention so capacity can go unused; (b) `SERIALIZABLE`: same problem, opaque retries; (c) serialize only the INSERT per dealership with `pg_advisory_xact_lock`, keep reads lock-free. Chose (c), plus (a) as defence in depth.
+- **Options weighed:** (a) treat 40P01 as a retryable conflict only: works, but wastes retries under contention so capacity can go unused; (b) `SERIALIZABLE`: same problem, opaque retries; (c) serialize only the INSERT per dealership with `pg_advisory_xact_lock`, keep reads lock-free. Chose (c), plus (a) as defence in depth. (Revised later: the lock-free read let requests be refused while capacity was free, see "Questioning a trade-off".)
 - **Verified:** concurrency tests run 10 times in a row with `-race`, all green; a SQL self-join in the test asserts zero overlapping confirmed rows.
 - **Lesson:** an in-memory fake can be faithful to the rules and still not faithful to the database's locking. Concurrency claims need tests against the real engine.
 
@@ -64,6 +64,20 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Second finding:** the design document claimed "DB pool with timeouts", but none were set, so a writer stalled while holding a dealership's advisory lock would block every booking there.
 - **Fix:** PostgreSQL `lock_timeout` (2 s) and `statement_timeout` (5 s) on every connection, an 8-second deadline per request, and `503 dealership_busy` with `Retry-After` (not retried by the service, to avoid piling up on the lock). The design document now states exactly this.
 - **Verified:** a PostgreSQL test holds the dealership lock in another transaction and asserts the booking gives up after about 2 seconds with the right error; breaking the error mapping on purpose makes it fail.
+
+## Questioning a trade-off: refused while capacity was free
+
+- **What I noticed:** reading the booking code, the fix for the deadlock locked only the INSERT. Capacity was still read without the lock, every request picked the *first* free technician and bay, and a lost race was retried at most 3 times before answering `409 no_capacity`. In a burst for one slot, every request picks the same pair, so after 3 lost races customers would be refused while other technicians and bays were still free. I judged that trade-off not worth it: the lock was already paid for on every booking, so keeping the read outside it saved almost nothing.
+- **Asked:** write the failing test first, then fix. Test: a dealership with 10 general technicians and 10 bays, 25 concurrent requests for one slot, one car each; expect exactly 10 confirmed and 15 `no_capacity`.
+- **Evidence before the fix** (real PostgreSQL, failed on 5 of 5 runs):
+  ```
+  postgres_test.go:371: confirmed=4 no_capacity=21, want 10 and 15 (free technicians and bays were left unused)
+  FAIL  .../internal/store/postgres
+  ```
+  The same test against the in-memory store **passed** before the fix: its insert is too fast for requests to interleave. Second time the fake hid a concurrency problem.
+- **Fix:** the store's new `Reserve` runs one transaction per booking: dealership advisory lock, read capacity, pick, insert, commit. Nothing else can book at that dealership in between, so the read is never stale. The retry loop is gone. A constraint conflict, which the lock now makes impossible for same-dealership bookings, is reported as `503` with `Retry-After`, never as `no_capacity`, since capacity may still be free.
+- **Cost accepted:** bookings at one dealership run one after another, each holding the lock for a few milliseconds. Different dealerships do not wait for each other, and availability reads stay lock-free.
+- **Verified:** the burst test now confirms exactly 10; full suite against PostgreSQL with `-race`; all concurrency tests repeated 10 times; demo script re-run on a fresh Docker stack. Mutation check: moving the capacity read back outside the lock makes the burst test fail again. Design document, sequence diagram, API contract and README updated to match.
 
 ## End-to-end verification
 

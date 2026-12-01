@@ -151,12 +151,24 @@ func (s *Store) GetVehicle(ctx context.Context, id uuid.UUID) (domain.Vehicle, e
 	return v, notFound(err)
 }
 
-// LoadCapacity implements booking.Store. The overlap filter (&&) is served by
-// the GiST indexes that back the exclusion constraints.
+// querier is satisfied by both the pool (lock-free reads) and a transaction
+// (reads inside the dealership lock).
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// LoadCapacity implements booking.Store. It takes no locks.
 func (s *Store) LoadCapacity(ctx context.Context, dealershipID uuid.UUID, w domain.Interval) (domain.Capacity, error) {
+	return loadCapacity(ctx, s.pool, dealershipID, w)
+}
+
+// loadCapacity reads technicians and bays with their overlapping confirmed
+// bookings. The overlap filter (&&) is served by the GiST indexes that back
+// the exclusion constraints.
+func loadCapacity(ctx context.Context, q querier, dealershipID uuid.UUID, w domain.Interval) (domain.Capacity, error) {
 	var c domain.Capacity
 
-	rows, err := s.pool.Query(ctx, `
+	rows, err := q.Query(ctx, `
 		SELECT t.id, t.name, t.skills, lower(a.slot), upper(a.slot)
 		FROM technician t
 		LEFT JOIN appointment a
@@ -188,7 +200,7 @@ func (s *Store) LoadCapacity(ctx context.Context, dealershipID uuid.UUID, w doma
 		return c, err
 	}
 
-	rows, err = s.pool.Query(ctx, `
+	rows, err = q.Query(ctx, `
 		SELECT b.id, b.name, lower(a.slot), upper(a.slot)
 		FROM service_bay b
 		LEFT JOIN appointment a
@@ -218,47 +230,98 @@ func (s *Store) LoadCapacity(ctx context.Context, dealershipID uuid.UUID, w doma
 	return c, rows.Err()
 }
 
-// InsertAppointment implements booking.Store.
+// lockDealership takes the transaction-scoped write lock for one dealership.
+// Different dealerships never block each other.
+const lockDealership = `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`
+
+// Reserve implements booking.Store.
 //
-// The exclusion constraints are the guarantee against double booking. On
-// their own, though, concurrent inserts that clash on BOTH constraints
-// (same technician and same bay) wait on each other's uncommitted rows and
-// Postgres aborts one with a deadlock (40P01). Our concurrency test found
-// this. So inserts take a transaction-scoped advisory lock per dealership:
-// writers for one dealership queue briefly, a loser sees the winner's
-// committed row and gets a clean 23P01, and different dealerships never
-// block each other. Reads (availability, capacity) stay lock-free.
+// One short transaction per booking: take the dealership's advisory lock,
+// read capacity, let the caller pick a technician and bay, insert, commit.
+// Under READ COMMITTED each statement sees everything committed before it
+// started, and the previous lock holder committed before releasing the lock,
+// so the read is never stale and two bookings for one dealership can never
+// pick the same free pair.
+//
+// History: the first version read capacity without the lock and only
+// serialized the INSERT, retrying up to 3 times on 23P01. A burst for one slot
+// then made every request pick the same "first free" pair; after 3 lost races
+// requests were refused while technicians and bays were still free. Reading
+// inside the lock removes that failure mode and the retry loop with it.
+// Earlier still, inserts without any lock deadlocked (40P01) when they clashed
+// on both the technician and bay constraints.
+//
+// The exclusion constraints stay as the final guarantee.
+func (s *Store) Reserve(ctx context.Context, dealershipID uuid.UUID, slot domain.Interval,
+	pick func(domain.Capacity) (domain.Appointment, error),
+) (domain.Appointment, error) {
+	var appt domain.Appointment
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, lockDealership, dealershipID); err != nil {
+			return err
+		}
+		c, err := loadCapacity(ctx, tx, dealershipID, slot)
+		if err != nil {
+			return err
+		}
+		if appt, err = pick(c); err != nil {
+			return err
+		}
+		return insert(ctx, tx, appt)
+	})
+	if err != nil {
+		return domain.Appointment{}, mapWriteError(err)
+	}
+	return appt, nil
+}
+
+// InsertAppointment stores a fully specified appointment under the same
+// dealership lock, without choosing resources. Tests use it to set up
+// fixtures and to exercise the constraints directly.
 func (s *Store) InsertAppointment(ctx context.Context, a domain.Appointment) error {
+	return mapWriteError(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, lockDealership, a.DealershipID); err != nil {
+			return err
+		}
+		return insert(ctx, tx, a)
+	}))
+}
+
+func insert(ctx context.Context, tx pgx.Tx, a domain.Appointment) error {
 	var key *string
 	if a.IdempotencyKey != "" {
 		key = &a.IdempotencyKey
 	}
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, a.DealershipID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `
-			INSERT INTO appointment (id, dealership_id, customer_id, vehicle_id, service_type_id,
-			                         technician_id, bay_id, slot, status, idempotency_key, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, tstzrange($8, $9, '[)'), $10, $11, $12)`,
-			a.ID, a.DealershipID, a.CustomerID, a.VehicleID, a.ServiceTypeID,
-			a.TechnicianID, a.BayID, a.Slot.Start, a.Slot.End, a.Status, key, a.CreatedAt)
-		return err
-	})
+	_, err := tx.Exec(ctx, `
+		INSERT INTO appointment (id, dealership_id, customer_id, vehicle_id, service_type_id,
+		                         technician_id, bay_id, slot, status, idempotency_key, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, tstzrange($8, $9, '[)'), $10, $11, $12)`,
+		a.ID, a.DealershipID, a.CustomerID, a.VehicleID, a.ServiceTypeID,
+		a.TechnicianID, a.BayID, a.Slot.Start, a.Slot.End, a.Status, key, a.CreatedAt)
+	return err
+}
+
+// mapWriteError translates PostgreSQL errors into domain errors. Errors that
+// are not PostgreSQL errors (for example domain.ErrNoCapacity from pick) pass
+// through unchanged.
+func mapWriteError(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch {
 		case pgErr.Code == sqlStateLockNotAvailable:
 			// Another writer held the dealership lock past LockTimeout. Waiting
-			// longer or retrying here would pile up requests: let the client retry.
+			// longer would pile up requests: let the client retry.
 			return domain.ErrUnavailable
 		case pgErr.Code == sqlStateDeadlock:
-			// Defence in depth (e.g. a writer that bypasses the lock): retryable.
+			// Same-dealership bookings cannot deadlock (they are serialized).
+			// Possible only for the same vehicle booked at two dealerships at once.
 			return fmt.Errorf("%w: deadlock", domain.ErrConflict)
 		case pgErr.Code == sqlStateExclusionViolation && pgErr.ConstraintName == vehicleOverlapConstraint:
 			// Not retryable: picking another technician or bay cannot help.
 			return domain.ErrVehicleAlreadyBooked
 		case pgErr.Code == sqlStateExclusionViolation:
+			// Technician or bay taken: impossible through Reserve, kept as a
+			// safety net for writers that bypass the lock.
 			return fmt.Errorf("%w: %s", domain.ErrConflict, pgErr.ConstraintName)
 		case pgErr.Code == sqlStateUniqueViolation && pgErr.ConstraintName == idempotencyConstraint:
 			return domain.ErrDuplicateIdempotency

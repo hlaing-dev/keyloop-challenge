@@ -316,6 +316,63 @@ func TestConcurrentBookingsNeverDoubleBook(t *testing.T) {
 	}
 }
 
+// A larger dealership (10 general technicians, 10 bays) hit by a burst of 25
+// requests for the same slot, one car each. Every free technician and bay must
+// be used: exactly 10 bookings, and only the 15 that truly do not fit are told
+// there is no capacity. Nobody may be refused while a pair is still free.
+func TestBurstUsesEveryFreeTechnicianAndBay(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	const resources, n = 10, 25
+	large := uuid.MustParse("d2000000-0000-0000-0000-000000000001")
+	if _, err := pool.Exec(ctx, `INSERT INTO dealership (id, name, timezone, opens_at, closes_at)
+		VALUES ($1, 'Large test dealership', 'Europe/London', '08:00', '18:00') ON CONFLICT DO NOTHING`, large); err != nil {
+		t.Fatal(err)
+	}
+	for i := range resources {
+		if _, err := pool.Exec(ctx, `INSERT INTO technician (id, dealership_id, name, skills)
+			VALUES ($1, $2, $3, '{general}') ON CONFLICT DO NOTHING`,
+			uuid.NewSHA1(large, []byte(fmt.Sprint("tech", i))), large, fmt.Sprintf("Tech %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO service_bay (id, dealership_id, name)
+			VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+			uuid.NewSHA1(large, []byte(fmt.Sprint("bay", i))), large, fmt.Sprintf("Bay %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := svc()
+	var ok, full atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range n {
+		c := cmd(seed.OilChange, mon(10, 0))
+		c.DealershipID, c.VehicleID = large, freshVehicle()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, err := s.Book(ctx, c)
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, domain.ErrNoCapacity):
+				full.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if ok.Load() != resources || full.Load() != n-resources {
+		t.Errorf("confirmed=%d no_capacity=%d, want %d and %d (free technicians and bays were left unused)",
+			ok.Load(), full.Load(), resources, n-resources)
+	}
+}
+
 // The same car requested many times at once for one slot: exactly one booking
 // wins and every other request is told the vehicle is already booked, even
 // though a technician and a bay are still free.

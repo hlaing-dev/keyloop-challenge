@@ -1,6 +1,9 @@
 // Package memory is an in-memory booking.Store. It enforces the same
 // no-overlap rules as the Postgres exclusion constraints (technician, bay and
-// vehicle), under a mutex, so it is a faithful fake for service and HTTP tests.
+// vehicle), and like Postgres it reads capacity, picks and inserts as one
+// atomic step (here under a mutex), so it is a faithful fake for service and
+// HTTP tests. It cannot reproduce PostgreSQL's locking behaviour; the
+// concurrency guarantees are proven by the PostgreSQL integration tests.
 package memory
 
 import (
@@ -22,10 +25,6 @@ type Store struct {
 	technicians  map[uuid.UUID][]domain.Technician // by dealership
 	bays         map[uuid.UUID][]domain.Resource   // by dealership
 	appts        map[uuid.UUID]domain.Appointment
-
-	// BeforeInsert, if set, runs inside InsertAppointment before the overlap
-	// check. Tests use it to simulate a concurrent booking winning a race.
-	BeforeInsert func(s *Store, a domain.Appointment)
 }
 
 // New returns an empty store.
@@ -108,6 +107,26 @@ func (s *Store) GetVehicle(_ context.Context, id uuid.UUID) (domain.Vehicle, err
 func (s *Store) LoadCapacity(_ context.Context, dealershipID uuid.UUID, window domain.Interval) (domain.Capacity, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.capacity(dealershipID, window), nil
+}
+
+// Reserve implements booking.Store: read, pick and insert under one lock.
+func (s *Store) Reserve(_ context.Context, dealershipID uuid.UUID, slot domain.Interval,
+	pick func(domain.Capacity) (domain.Appointment, error),
+) (domain.Appointment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, err := pick(s.capacity(dealershipID, slot))
+	if err != nil {
+		return domain.Appointment{}, err
+	}
+	if err := s.insert(a); err != nil {
+		return domain.Appointment{}, err
+	}
+	return a, nil
+}
+
+func (s *Store) capacity(dealershipID uuid.UUID, window domain.Interval) domain.Capacity {
 	busy := func(match func(domain.Appointment) bool) []domain.Interval {
 		var out []domain.Interval
 		for _, a := range s.appts {
@@ -128,25 +147,19 @@ func (s *Store) LoadCapacity(_ context.Context, dealershipID uuid.UUID, window d
 	}
 	sort.Slice(c.Technicians, func(i, j int) bool { return c.Technicians[i].Name < c.Technicians[j].Name })
 	sort.Slice(c.Bays, func(i, j int) bool { return c.Bays[i].Name < c.Bays[j].Name })
-	return c, nil
+	return c
 }
 
-// InsertAppointment implements booking.Store.
-func (s *Store) InsertAppointment(_ context.Context, a domain.Appointment) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.BeforeInsert != nil {
-		hook := s.BeforeInsert
-		s.BeforeInsert = nil // run once
-		hook(s, a)
-	}
+// insert applies the same rules as the PostgreSQL constraints. The caller
+// holds the lock.
+func (s *Store) insert(a domain.Appointment) error {
 	for _, e := range s.appts {
 		if a.IdempotencyKey != "" && e.IdempotencyKey == a.IdempotencyKey {
 			return domain.ErrDuplicateIdempotency
 		}
 	}
-	// A vehicle clash wins over a resource clash: retrying with another
-	// technician or bay cannot fix it.
+	// A vehicle clash wins over a resource clash: another technician or bay
+	// cannot fix it.
 	resourceTaken := false
 	for _, e := range s.appts {
 		if e.Status != domain.StatusConfirmed || !e.Slot.Overlaps(a.Slot) {
@@ -165,10 +178,6 @@ func (s *Store) InsertAppointment(_ context.Context, a domain.Appointment) error
 	s.appts[a.ID] = a
 	return nil
 }
-
-// PutAppointmentUnlocked stores an appointment without checks. Only for use
-// inside a BeforeInsert hook, where the lock is already held.
-func (s *Store) PutAppointmentUnlocked(a domain.Appointment) { s.appts[a.ID] = a }
 
 // GetAppointment implements booking.Store.
 func (s *Store) GetAppointment(_ context.Context, id uuid.UUID) (domain.Appointment, error) {

@@ -42,9 +42,9 @@ What the tests cover:
 | Layer | File | Highlights |
 |---|---|---|
 | Domain (pure) | `internal/domain/domain_test.go` | Half-open interval overlap table, opening hours across DST and across a UTC date boundary, resource picking (technician bottleneck, bay bottleneck, unqualified staff), availability grid. |
-| Booking service | `internal/booking/service_test.go` | Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, the same vehicle cannot be booked into overlapping slots, retry after losing a race, retries are bounded, idempotency replay and misuse, 20 concurrent requests (one car each) produce exactly 2 bookings. |
+| Booking service | `internal/booking/service_test.go` | Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, the same vehicle cannot be booked into overlapping slots, a write conflict is reported as `503` (never as `no_capacity`) and not retried in the server, idempotency replay and misuse, 20 concurrent requests (one car each) produce exactly 2 bookings, a 25-request burst at a 10-technician, 10-bay dealership produces exactly 10. |
 | HTTP | `internal/httpapi/server_test.go` | Full book/get/cancel flow, every error code and status, `Idempotency-Key` and `Idempotent-Replayed`, request ID echo and sanitising, `/readyz`, Prometheus counters. |
-| PostgreSQL | `internal/store/postgres/postgres_test.go` | Migrations idempotent, seed matches the in-memory fixture, exclusion constraints (technician, bay, vehicle, back-to-back, cancelled rows ignored), **25 concurrent bookings through the real DB confirm exactly 2 with zero overlapping rows**, 10 concurrent requests for the same car confirm exactly 1, concurrent same-key requests create one appointment. |
+| PostgreSQL | `internal/store/postgres/postgres_test.go` | Migrations idempotent, seed matches the in-memory fixture, exclusion constraints (technician, bay, vehicle, back-to-back, cancelled rows ignored), **25 concurrent bookings through the real DB confirm exactly 2 with zero overlapping rows**, **a 25-request burst at a dealership with 10 technicians and 10 bays confirms exactly 10 (no request is refused while a pair is free)**, 10 concurrent requests for the same car confirm exactly 1, concurrent same-key requests create one appointment. |
 
 Postgres tests run only when `TEST_DATABASE_URL` is set, so `go test ./...` works anywhere. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, all tests with `-race` against a Postgres service, and `govulncheck`.
 
@@ -80,18 +80,18 @@ Errors always look like `{"error":{"code":"no_capacity","message":"…","fields"
 
 ## How double booking is prevented (short version)
 
-1. The service reads the dealership's technicians and bays with their overlapping bookings (no locks) and picks the first qualified technician and first bay that are both free (`domain.PickResources`).
-2. It inserts the appointment in a short transaction holding a per-dealership advisory lock.
-3. Three Postgres `EXCLUDE USING gist (… WITH =, slot WITH &&)` constraints make an overlapping confirmed booking for the same technician, bay or vehicle impossible. If a concurrent request won a technician or bay, the insert fails with `23P01`, and the service re-reads and tries the next free pair (max 3 attempts), else `409 no_capacity`. A vehicle clash is not retried: it returns `409 vehicle_already_booked` straight away.
+1. Each booking runs in one short transaction that first takes a per-dealership advisory lock (`pg_advisory_xact_lock`). Bookings at the same dealership run one after another; different dealerships never wait for each other.
+2. Inside the lock it reads the dealership's technicians and bays with their overlapping bookings and picks the first qualified technician and first bay that are both free (`domain.PickResources`), then inserts and commits. Because nothing else can book at that dealership in between, the read is never stale: if a pair is free, the booking gets it, and `409 no_capacity` means nothing is free.
+3. Three Postgres `EXCLUDE USING gist (… WITH =, slot WITH &&)` constraints make an overlapping confirmed booking for the same technician, bay or vehicle impossible, whatever the application does. A vehicle clash returns `409 vehicle_already_booked`. If the lock is not free within 2 seconds the client gets `503 dealership_busy` with `Retry-After`.
 
-Details, alternatives and the deadlock we found on the way are in [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md#6-data-flow-booking-a-slot).
+Details, alternatives, and the two concurrency bugs found on the way (a deadlock, then refusals while capacity was free) are in [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md#6-data-flow-booking-a-slot).
 
 ## Project layout
 
 ```
 cmd/api/                  wiring, config, graceful shutdown
 internal/domain/          pure rules: intervals, opening hours, allocation (no IO)
-internal/booking/         use cases + Store port, retry loop, idempotency
+internal/booking/         use cases + Store port, allocation, idempotency
 internal/store/postgres/  pgx adapter, migrations runner, integration tests
 internal/store/memory/    in-memory adapter for fast tests
 internal/httpapi/         routes, validation, error mapping, logging/metrics middleware
@@ -117,11 +117,12 @@ Listed with reasons in [`docs/SYSTEM_DESIGN.md` section 2](docs/SYSTEM_DESIGN.md
 
 **Verification: how I checked the agent's work.**
 - *Real database, real concurrency.* All in-memory tests passed, but the 25-way race test against real PostgreSQL failed with `deadlock detected`. The in-memory store could not reproduce PostgreSQL's locking. I traced the cause (inserts clashing on both exclusion constraints wait on each other), compared three fixes and chose a per-dealership advisory lock around the insert only. Lesson: a passing fake is not evidence for concurrency behaviour.
+- *Questioning the trade-off.* That first fix still read capacity outside the lock and retried up to 3 times on a clash. Reviewing it, I asked what happens in a burst: every request picks the same "first free" pair, so after 3 lost races people are refused while technicians and bays are still free. I had a test written first, a 25-request burst at a dealership with 10 technicians and 10 bays: on real PostgreSQL it confirmed only 4 and refused 21. The in-memory version of the same test passed, the fake again hiding the problem. The fix reads and picks inside the dealership lock, which removed the retry loop entirely; the test now confirms exactly 10. Moving the read back outside the lock on purpose makes it fail again.
 - *Mutation testing.* I had each domain rule broken on purpose to confirm a test fails. Ignoring the dealership time zone was **not** caught, because in London the UTC and local dates always match during opening hours. I added a Los Angeles case that crosses the UTC date boundary.
 - *Reading real output.* I ran the stack in Docker and read the actual logs and responses. That caught a duplicated `request_id` and nanosecond durations in the logs, which no test checked.
 - *Repetition and race detector.* Concurrency tests run with `-race` and were repeated 10 times to rule out flakiness. A SQL self-join in the test asserts that no overlapping confirmed rows exist.
 
-**Ownership.** I can explain every choice in this repository and its trade-off: exclusion constraints over `SELECT ... FOR UPDATE` or `SERIALIZABLE`; lock-free reads but inserts serialized per dealership; half-open intervals; idempotency keys compared against the original request. Where the first version was wrong (deadlock under contention, a missing time zone test, log fields), the fix and the reason are in the log.
+**Ownership.** I can explain every choice in this repository and its trade-off: exclusion constraints over `SELECT ... FOR UPDATE` or `SERIALIZABLE`; bookings serialized per dealership with the capacity read inside the lock, while availability reads stay lock-free; half-open intervals; idempotency keys compared against the original request. Where an earlier version was wrong (deadlock under contention, refusals while capacity was free, a missing time zone test, log fields), the fix and the reason are in the log.
 
 ## What I would do next
 

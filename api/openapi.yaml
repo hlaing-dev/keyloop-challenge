@@ -48,8 +48,10 @@ paths:
       tags: [appointments]
       summary: Book a service appointment
       description: |
-        Checks availability and books atomically. The system chooses the
-        technician and bay. Send an Idempotency-Key to make retries safe.
+        Checks availability and books atomically: bookings for one dealership
+        are serialized, so if a qualified technician and a bay are free the
+        booking gets them, and no_capacity means none are. The system chooses
+        the technician and bay. Send an Idempotency-Key to make retries safe.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -89,7 +91,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: 'dealership_busy: another booking held the dealership lock too long; retry (same Idempotency-Key is safe)'
+          description: 'dealership_busy: the dealership lock was not free within 2 seconds, or a rare write conflict occurred (capacity may still be free); retry after Retry-After seconds (same Idempotency-Key is safe)'
           headers:
             Retry-After: { schema: { type: integer, example: 1 } }
           content:

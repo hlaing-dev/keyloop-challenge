@@ -9,19 +9,24 @@ sequenceDiagram
     H->>B: Book(cmd)
     B->>DB: load dealership, service type, vehicle (owner check)
     B->>B: end = start + duration, check opening hours (dealer TZ)
-    loop up to 3 attempts
-        B->>DB: read technicians + bays at dealership,<br/>with confirmed slots overlapping [start,end) (no lock)
-        B->>B: PickResources (deterministic: first free by name)
-        alt nothing free
-            B-->>H: ErrNoCapacity (409)
-        end
-        B->>DB: BEGIN, pg_advisory_xact_lock(dealership)
-        B->>DB: INSERT appointment (status confirmed)
-        alt exclusion violation 23P01 (lost a race)
-            DB-->>B: ROLLBACK, re-read and pick next free pair
-        else ok
-            B->>DB: COMMIT (releases lock)
-        end
+    B->>DB: BEGIN, pg_advisory_xact_lock(dealership)
+    alt lock not free within 2 s (lock_timeout)
+        DB-->>B: 55P03, ROLLBACK
+        B-->>H: ErrUnavailable (503 + Retry-After)
+    end
+    Note over B,DB: inside the lock: no other booking for this<br/>dealership can commit, so the read is never stale
+    B->>DB: read technicians + bays at dealership,<br/>with confirmed slots overlapping [start,end)
+    B->>B: PickResources (first free qualified technician, first free bay)
+    alt nothing free
+        B->>DB: ROLLBACK
+        B-->>H: ErrNoCapacity (409)
+    end
+    B->>DB: INSERT appointment (status confirmed)
+    alt same vehicle already booked (23P01 no_vehicle_overlap)
+        DB-->>B: ROLLBACK
+        B-->>H: ErrVehicleAlreadyBooked (409)
+    else ok
+        B->>DB: COMMIT (releases lock)
     end
     B-->>H: Appointment
     H-->>C: 201 Created
