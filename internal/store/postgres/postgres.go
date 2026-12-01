@@ -394,9 +394,29 @@ func (s *Store) Reserve(ctx context.Context, r booking.ReserveRequest) (domain.A
 		return insert(ctx, tx, appt)
 	})
 	if err != nil {
-		return domain.Appointment{}, mapWriteError(err)
+		err = mapWriteError(err)
+		if errors.Is(err, domain.ErrVehicleAlreadyBooked) {
+			return domain.Appointment{}, s.vehicleConflict(ctx, appt, err)
+		}
+		return domain.Appointment{}, err
 	}
 	return appt, nil
+}
+
+// vehicleConflict finds the confirmed appointment that blocked a booking for
+// the same vehicle, so the client can be told which one. If it cannot be
+// read (for example it was cancelled meanwhile), the plain error is returned.
+func (s *Store) vehicleConflict(ctx context.Context, a domain.Appointment, plain error) error {
+	var c domain.VehicleBookedError
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, lower(slot), upper(slot) FROM appointment
+		WHERE vehicle_id = $1 AND status = 'confirmed' AND slot && tstzrange($2, $3, '[)')
+		ORDER BY lower(slot) LIMIT 1`, a.VehicleID, a.Slot.Start, a.Slot.End).
+		Scan(&c.AppointmentID, &c.Slot.Start, &c.Slot.End)
+	if err != nil {
+		return plain
+	}
+	return &c
 }
 
 func insert(ctx context.Context, tx pgx.Tx, a domain.Appointment) error {
@@ -446,16 +466,18 @@ func mapWriteError(err error) error {
 }
 
 const selectAppointment = `
-	SELECT a.id, a.dealership_id, a.customer_id, a.vehicle_id, a.service_type_id,
+	SELECT a.id, a.dealership_id, d.timezone, a.customer_id, a.vehicle_id, a.service_type_id, st.name,
 	       a.technician_id, t.name, a.bay_id, b.name, lower(a.slot), upper(a.slot),
 	       a.status, COALESCE(a.idempotency_key, ''), a.created_at
 	FROM %s a
+	JOIN dealership d ON d.id = a.dealership_id
+	JOIN service_type st ON st.id = a.service_type_id
 	JOIN technician t ON t.id = a.technician_id
 	JOIN service_bay b ON b.id = a.bay_id`
 
 func scanAppointment(row pgx.Row) (domain.Appointment, error) {
 	var a domain.Appointment
-	err := row.Scan(&a.ID, &a.DealershipID, &a.CustomerID, &a.VehicleID, &a.ServiceTypeID,
+	err := row.Scan(&a.ID, &a.DealershipID, &a.DealershipTimeZone, &a.CustomerID, &a.VehicleID, &a.ServiceTypeID, &a.ServiceTypeName,
 		&a.TechnicianID, &a.TechnicianName, &a.BayID, &a.BayName, &a.Slot.Start, &a.Slot.End,
 		&a.Status, &a.IdempotencyKey, &a.CreatedAt)
 	return a, mapReadError(err)

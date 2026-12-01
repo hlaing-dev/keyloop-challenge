@@ -16,14 +16,42 @@ import (
 // maxIdempotencyKeyLen bounds the Idempotency-Key header.
 const maxIdempotencyKeyLen = 128
 
-// fieldErrors collects validation problems by field name, so a client gets
-// every problem in one response.
-type fieldErrors map[string]string
+// fieldProblem points at one invalid input by where it was sent, following
+// RFC 9457: a JSON Pointer into the body, a path or query parameter, or a
+// header.
+type fieldProblem struct {
+	Pointer   string `json:"pointer,omitempty"`
+	Parameter string `json:"parameter,omitempty"`
+	Header    string `json:"header,omitempty"`
+	Detail    string `json:"detail"`
+}
 
-func (f fieldErrors) uuid(field, v string) uuid.UUID {
+// fieldErrors collects every validation problem, so a client gets all of
+// them in one response.
+type fieldErrors []fieldProblem
+
+func (f *fieldErrors) body(name, detail string) {
+	*f = append(*f, fieldProblem{Pointer: "#/" + name, Detail: detail})
+}
+func (f *fieldErrors) param(name, detail string) {
+	*f = append(*f, fieldProblem{Parameter: name, Detail: detail})
+}
+func (f *fieldErrors) header(name, detail string) {
+	*f = append(*f, fieldProblem{Header: name, Detail: detail})
+}
+
+func (f *fieldErrors) bodyUUID(name, v string) uuid.UUID {
 	id, err := uuid.Parse(v)
 	if err != nil {
-		f[field] = "must be a UUID"
+		f.body(name, "must be a UUID")
+	}
+	return id
+}
+
+func (f *fieldErrors) paramUUID(name, v string) uuid.UUID {
+	id, err := uuid.Parse(v)
+	if err != nil {
+		f.param(name, "must be a UUID")
 	}
 	return id
 }
@@ -42,24 +70,24 @@ type bookRequest struct {
 // precision would not survive a round trip through PostgreSQL, which would
 // make an honest idempotent retry look like a different request.
 func (req bookRequest) toCommand(idempotencyKey string) (booking.BookCommand, fieldErrors) {
-	errs := fieldErrors{}
+	var errs fieldErrors
 	cmd := booking.BookCommand{
-		DealershipID:   errs.uuid("dealership_id", req.DealershipID),
-		CustomerID:     errs.uuid("customer_id", req.CustomerID),
-		VehicleID:      errs.uuid("vehicle_id", req.VehicleID),
-		ServiceTypeID:  errs.uuid("service_type_id", req.ServiceTypeID),
+		DealershipID:   errs.bodyUUID("dealership_id", req.DealershipID),
+		CustomerID:     errs.bodyUUID("customer_id", req.CustomerID),
+		VehicleID:      errs.bodyUUID("vehicle_id", req.VehicleID),
+		ServiceTypeID:  errs.bodyUUID("service_type_id", req.ServiceTypeID),
 		IdempotencyKey: idempotencyKey,
 	}
 	start, err := time.Parse(time.RFC3339, req.StartTime)
 	switch {
 	case err != nil:
-		errs["start_time"] = "must be RFC 3339, e.g. 2026-12-07T10:00:00Z"
+		errs.body("start_time", "must be RFC 3339, e.g. 2026-12-07T10:00:00Z")
 	case start.Second() != 0 || start.Nanosecond() != 0:
-		errs["start_time"] = "must be a whole minute (no seconds), e.g. 2026-12-07T10:00:00Z"
+		errs.body("start_time", "must be a whole minute (no seconds), e.g. 2026-12-07T10:00:00Z")
 	}
 	cmd.Start = start
 	if len(idempotencyKey) > maxIdempotencyKeyLen {
-		errs["Idempotency-Key"] = "must be at most 128 characters"
+		errs.header("Idempotency-Key", "must be at most 128 characters")
 	}
 	return cmd, errs
 }
@@ -73,32 +101,46 @@ type availabilityQuery struct {
 }
 
 func parseAvailabilityQuery(dealershipID string, q url.Values) (availabilityQuery, fieldErrors) {
-	errs := fieldErrors{}
+	var errs fieldErrors
 	out := availabilityQuery{
-		DealershipID:  errs.uuid("id", dealershipID),
-		ServiceTypeID: errs.uuid("service_type_id", q.Get("service_type_id")),
+		DealershipID:  errs.paramUUID("id", dealershipID),
+		ServiceTypeID: errs.paramUUID("service_type_id", q.Get("service_type_id")),
 		DateText:      q.Get("date"),
 	}
 	date, err := time.Parse(time.DateOnly, out.DateText)
 	if err != nil {
-		errs["date"] = "must be YYYY-MM-DD"
+		errs.param("date", "must be YYYY-MM-DD")
 	}
 	out.Date = date
 	return out, errs
 }
 
+// appointmentResponse is the one representation of an appointment: booking,
+// reading and cancelling return exactly this.
 type appointmentResponse struct {
-	ID            uuid.UUID        `json:"id"`
-	Status        string           `json:"status"`
-	DealershipID  uuid.UUID        `json:"dealership_id"`
-	CustomerID    uuid.UUID        `json:"customer_id"`
-	VehicleID     uuid.UUID        `json:"vehicle_id"`
-	ServiceTypeID uuid.UUID        `json:"service_type_id"`
-	Technician    resourceResponse `json:"technician"`
-	ServiceBay    resourceResponse `json:"service_bay"`
-	StartTime     time.Time        `json:"start_time"`
-	EndTime       time.Time        `json:"end_time"`
-	CreatedAt     time.Time        `json:"created_at"`
+	ID          uuid.UUID           `json:"id"`
+	Status      string              `json:"status"`
+	Dealership  dealershipResponse  `json:"dealership"`
+	CustomerID  uuid.UUID           `json:"customer_id"`
+	VehicleID   uuid.UUID           `json:"vehicle_id"`
+	ServiceType serviceTypeResponse `json:"service_type"`
+	Technician  resourceResponse    `json:"technician"`
+	ServiceBay  resourceResponse    `json:"service_bay"`
+	StartTime   time.Time           `json:"start_time"`
+	EndTime     time.Time           `json:"end_time"`
+	CreatedAt   time.Time           `json:"created_at"`
+}
+
+// dealershipResponse carries the time zone so a client can show local times.
+type dealershipResponse struct {
+	ID       uuid.UUID `json:"id"`
+	TimeZone string    `json:"time_zone"`
+}
+
+type serviceTypeResponse struct {
+	ID              uuid.UUID `json:"id"`
+	Name            string    `json:"name"`
+	DurationMinutes int       `json:"duration_minutes"`
 }
 
 type resourceResponse struct {
@@ -108,25 +150,40 @@ type resourceResponse struct {
 
 func newAppointmentResponse(a domain.Appointment) appointmentResponse {
 	return appointmentResponse{
-		ID: a.ID, Status: a.Status, DealershipID: a.DealershipID, CustomerID: a.CustomerID,
-		VehicleID: a.VehicleID, ServiceTypeID: a.ServiceTypeID,
+		ID:         a.ID,
+		Status:     a.Status,
+		Dealership: dealershipResponse{ID: a.DealershipID, TimeZone: a.DealershipTimeZone},
+		CustomerID: a.CustomerID,
+		VehicleID:  a.VehicleID,
+		ServiceType: serviceTypeResponse{
+			ID: a.ServiceTypeID, Name: a.ServiceTypeName,
+			DurationMinutes: int(a.Slot.End.Sub(a.Slot.Start) / time.Minute),
+		},
 		Technician: resourceResponse{a.TechnicianID, a.TechnicianName},
 		ServiceBay: resourceResponse{a.BayID, a.BayName},
-		StartTime:  a.Slot.Start.UTC(), EndTime: a.Slot.End.UTC(), CreatedAt: a.CreatedAt.UTC(),
+		StartTime:  a.Slot.Start.UTC(),
+		EndTime:    a.Slot.End.UTC(),
+		CreatedAt:  a.CreatedAt.UTC(),
 	}
 }
 
 type availabilityResponse struct {
-	DealershipID  uuid.UUID   `json:"dealership_id"`
-	ServiceTypeID uuid.UUID   `json:"service_type_id"`
-	Date          string      `json:"date"`
-	Slots         []time.Time `json:"available_start_times"`
+	DealershipID    uuid.UUID   `json:"dealership_id"`
+	TimeZone        string      `json:"time_zone"`
+	ServiceTypeID   uuid.UUID   `json:"service_type_id"`
+	DurationMinutes int         `json:"duration_minutes"`
+	Date            string      `json:"date"`
+	Slots           []time.Time `json:"available_start_times"`
 }
 
-func newAvailabilityResponse(q availabilityQuery, slots []time.Time) availabilityResponse {
-	out := make([]time.Time, len(slots)) // never null in JSON
-	for i, t := range slots {
+func newAvailabilityResponse(q availabilityQuery, res booking.AvailabilityResult) availabilityResponse {
+	out := make([]time.Time, len(res.Starts)) // never null in JSON
+	for i, t := range res.Starts {
 		out[i] = t.UTC()
 	}
-	return availabilityResponse{DealershipID: q.DealershipID, ServiceTypeID: q.ServiceTypeID, Date: q.DateText, Slots: out}
+	return availabilityResponse{
+		DealershipID: q.DealershipID, TimeZone: res.TimeZone,
+		ServiceTypeID: q.ServiceTypeID, DurationMinutes: int(res.Duration / time.Minute),
+		Date: q.DateText, Slots: out,
+	}
 }

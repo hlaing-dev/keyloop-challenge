@@ -34,7 +34,7 @@ Demo IDs are in [`migrations/demo/seed.sql`](migrations/demo/seed.sql) and [`int
 make test               # unit tests: domain rules, booking service, HTTP layer (no Docker needed;
                         # the race detector needs a C compiler on Linux, e.g. gcc)
 make test-integration   # all of the above + real PostgreSQL tests (starts the db container)
-make cover              # coverage with Postgres (currently 89.7% of internal/...)
+make cover              # coverage with Postgres (currently 91.1% of internal/...)
 make lint               # go vet + gofmt
 ```
 
@@ -44,7 +44,7 @@ What the tests cover:
 |---|---|---|
 | Domain (pure) | `internal/domain/domain_test.go` | Half-open interval overlap table, opening hours across both DST changes and across a UTC date boundary, resource picking (technician bottleneck, bay bottleneck, unqualified staff), availability grid. |
 | Booking service | `internal/booking/service_test.go` | Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, the same vehicle cannot be booked into overlapping slots, a write conflict is reported as `503` (never as `no_capacity`) and not retried in the server, idempotency replay and misuse, keys scoped per customer, concurrent retries get the original booking even when it took the last free pair, 20 concurrent requests (one car each) produce exactly 2 bookings, a 25-request burst at a 10-technician, 10-bay dealership produces exactly 10. |
-| HTTP | `internal/httpapi/*_test.go` | Request validation in the DTOs (every bad field reported at once, whole-minute start times), full book/get/cancel flow, every error code and status, JSON 404/405 for unknown routes and methods, `Idempotency-Key` and `Idempotent-Replayed`, request ID echo and sanitising, panic recovery (including after the response started), client disconnects not counted as 500s, `/readyz`, Prometheus counters. The handlers depend on a small `BookingService` interface, so a fake service can be plugged in. |
+| HTTP | `internal/httpapi/*_test.go` | Request validation in the DTOs (every bad input reported at once, with a pointer to it; whole-minute start times), RFC 9457 problem responses (content type, documented `type`, specific `detail`, `request_id`; every code has a section in `docs/errors.md`), booking and reading return byte-for-byte the same body, a vehicle clash names the blocking appointment, full book/get/cancel flow, every error code and status, JSON 404/405 for unknown routes and methods, `Idempotency-Key` and `Idempotent-Replayed`, request ID echo and sanitising, panic recovery (including after the response started), client disconnects not counted as 500s, `/readyz`, Prometheus counters. The handlers depend on a small `BookingService` interface, so a fake service can be plugged in. |
 | PostgreSQL | `internal/store/postgres/postgres_test.go` | Migrations idempotent, seed matches the in-memory fixture, exclusion constraints (technician, bay, vehicle, back-to-back, cancelled rows ignored), **25 concurrent bookings through the real DB confirm exactly 2 with zero overlapping rows**, **a 25-request burst at a dealership with 10 technicians and 10 bays confirms exactly 10 (no request is refused while a pair is free)**, 10 concurrent requests for the same car confirm exactly 1, concurrent same-key requests create one appointment (also when only one pair is free), technician and bay must belong to the booking's dealership, lock and statement timeouts become `503` on reads and writes, a stuck dealership holds at most its writer limit of pool connections while others book normally, start-up survives another replica migrating for longer than the request lock timeout. Each concurrency, timeout and idempotency test was checked by breaking the code on purpose and seeing it fail. |
 
 Postgres tests run only when `TEST_DATABASE_URL` is set (they show as skipped otherwise), and refuse any database whose name does not end in `_test`, because they reset the schema. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs gofmt and `go vet`, staticcheck, all tests with `-race` against a Postgres service, `govulncheck` and a container build. Actions are pinned to commit SHAs, tools and base images to exact versions or digests.
@@ -55,8 +55,8 @@ Postgres tests run only when `TEST_DATABASE_URL` is set (they show as skipped ot
 |---|---|
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | Bookable start times (30-minute grid) for that local date |
 | `POST /v1/appointments` | Book. `201` with the assigned technician and bay, `409 no_capacity` or `409 vehicle_already_booked`, `422` rule violations, `503 temporarily_unavailable` (retry after a second). Optional `Idempotency-Key` header, scoped per customer. Start times are whole minutes. |
-| `GET /v1/appointments/{id}` | Read a booking |
-| `POST /v1/appointments/{id}/cancel` | Cancel and release resources |
+| `GET /v1/appointments/{id}` | Read a booking. Booking, reading and cancelling return exactly the same representation. |
+| `POST /v1/appointments/{id}/cancel` | Cancel and release resources (`status` becomes `cancelled`) |
 | `GET /healthz`, `/readyz`, `/metrics` | Liveness, readiness (DB ping), Prometheus |
 
 Example:
@@ -71,13 +71,40 @@ curl -s -X POST http://localhost:8080/v1/appointments \
        "start_time":"2030-01-07T10:00:00Z"}'
 ```
 
-```json
-{"id":"…","status":"confirmed","technician":{"id":"e1000000-…-0001","name":"Alice"},
- "service_bay":{"id":"b1000000-…-0001","name":"Bay 1"},
- "start_time":"2030-01-07T10:00:00Z","end_time":"2030-01-07T11:00:00Z", …}
+```
+HTTP/1.1 201 Created
+Location: /v1/appointments/f8df…
+
+{
+  "id": "f8df…", "status": "confirmed",
+  "dealership": { "id": "d100…0001", "time_zone": "Europe/London" },
+  "customer_id": "c100…0001", "vehicle_id": "f100…0001",
+  "service_type": { "id": "a100…0001", "name": "Oil change", "duration_minutes": 60 },
+  "technician": { "id": "e100…0001", "name": "Alice" },
+  "service_bay": { "id": "b100…0001", "name": "Bay 1" },
+  "start_time": "2030-01-07T10:00:00Z", "end_time": "2030-01-07T11:00:00Z",
+  "created_at": "2026-12-01T14:00:37Z"
+}
 ```
 
-Errors always look like `{"error":{"code":"no_capacity","message":"…","fields":{…}}}`.
+Successful responses are the resource itself; clients check the HTTP status. Errors follow [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457) as `application/problem+json`, with a `type` link to [`docs/errors.md`](docs/errors.md), a stable `code` to switch on, a `detail` about this occurrence and the `request_id` from the server log:
+
+```
+HTTP/1.1 409 Conflict
+Content-Type: application/problem+json
+
+{
+  "type": "https://github.com/hlaing-dev/keyloop-challenge/blob/main/docs/errors.md#vehicle_already_booked",
+  "title": "Vehicle already booked",
+  "status": 409,
+  "detail": "The vehicle already has confirmed appointment e699… from 2030-01-07T10:30:00Z to 2030-01-07T11:30:00Z.",
+  "code": "vehicle_already_booked",
+  "conflicting_appointment_id": "e699…",
+  "request_id": "6f1c…"
+}
+```
+
+Validation errors list every invalid input at once, each with a JSON Pointer into the body (`"pointer": "#/start_time"`), a `parameter` or a `header`.
 
 ## How double booking is prevented (short version)
 
@@ -96,7 +123,7 @@ internal/booking/         ports.go (Store, Metrics: what the use cases need), se
 internal/store/postgres/  pgx adapter, migrations runner, demo seeding, integration tests
 internal/store/memory/    in-memory adapter for fast tests
 internal/httpapi/         server.go (routes), dto.go (wire types + validation), handlers.go,
-                          errors.go (error envelope, status mapping), middleware.go, metrics.go, logging.go
+                          errors.go (RFC 9457 problems, status mapping), middleware.go, metrics.go, logging.go
 internal/testfixture/     demo IDs + in-memory fixture matching the demo seed (tests only)
 migrations/               embedded schema migrations (exclusion constraints, tenant integrity)
 migrations/demo/          demo data, loaded only when SEED_DEMO_DATA=true

@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -20,7 +22,11 @@ func (s *Server) book(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		s.writeError(w, r, http.StatusBadRequest, "invalid_json", "request body must be a JSON object with the documented fields")
+		detail := "The request body must be a JSON object with the documented fields: " + err.Error() + "."
+		if errors.Is(err, io.EOF) {
+			detail = "The request body is empty; send a JSON object with the documented fields."
+		}
+		s.writeProblem(w, r, http.StatusBadRequest, "invalid_json", detail, nil)
 		return
 	}
 	cmd, errs := req.toCommand(r.Header.Get("Idempotency-Key"))
@@ -72,12 +78,12 @@ func (s *Server) availability(w http.ResponseWriter, r *http.Request) {
 		s.writeValidation(w, r, errs)
 		return
 	}
-	slots, err := s.svc.Availability(r.Context(), q.DealershipID, q.ServiceTypeID, q.Date)
+	res, err := s.svc.Availability(r.Context(), q.DealershipID, q.ServiceTypeID, q.Date)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, newAvailabilityResponse(q, slots))
+	s.writeJSON(w, r, http.StatusOK, newAvailabilityResponse(q, res))
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +94,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
 	defer cancel()
 	if err := s.db.Ping(ctx); err != nil {
-		s.writeError(w, r, http.StatusServiceUnavailable, "not_ready", "database unreachable")
+		s.writeProblem(w, r, http.StatusServiceUnavailable, "not_ready", "The database is unreachable.", nil)
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
@@ -98,7 +104,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 func (s *Server) appointmentID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		s.writeValidation(w, r, fieldErrors{"id": "must be a UUID"})
+		s.writeValidation(w, r, fieldErrors{{Parameter: "id", Detail: "must be a UUID"}})
 		return uuid.Nil, false
 	}
 	return id, true

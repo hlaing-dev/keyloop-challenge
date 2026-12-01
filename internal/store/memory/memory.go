@@ -171,7 +171,7 @@ func (s *Store) insert(a domain.Appointment) error {
 			continue
 		}
 		if e.VehicleID == a.VehicleID {
-			return domain.ErrVehicleAlreadyBooked
+			return &domain.VehicleBookedError{AppointmentID: e.ID, Slot: e.Slot}
 		}
 		if e.TechnicianID == a.TechnicianID || e.BayID == a.BayID {
 			resourceTaken = true

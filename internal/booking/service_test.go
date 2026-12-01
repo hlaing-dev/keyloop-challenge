@@ -358,10 +358,14 @@ func TestAvailability(t *testing.T) {
 	svc, _ := newService(t, seed.Memory())
 	mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0))) // Alice 10:00-10:45
 
-	starts, err := svc.Availability(context.Background(), seed.Dealership, seed.TyreChange, mon(0, 0))
+	res, err := svc.Availability(context.Background(), seed.Dealership, seed.TyreChange, mon(0, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if res.TimeZone != "Europe/London" || res.Duration != 45*time.Minute {
+		t.Errorf("time zone %q, duration %v, want Europe/London and 45m", res.TimeZone, res.Duration)
+	}
+	starts := res.Starts
 	// 45-min tyre jobs on a 30-min grid, 08:00 to 17:00 (must end by 18:00),
 	// minus 09:30 and 10:00 and 10:30 which overlap Alice's 10:00-10:45.
 	for _, s := range starts {
@@ -450,5 +454,34 @@ func TestBook_IdempotencyKeysAreScopedPerCustomer(t *testing.T) {
 	b, replayed, err := svc.Book(context.Background(), tom)
 	if err != nil || replayed || a.ID == b.ID {
 		t.Fatalf("tom: %+v replayed=%v err=%v, want his own booking", b, replayed, err)
+	}
+}
+
+func TestNotFoundErrorsNameWhatIsMissing(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	c := cmd(seed.OilChange, mon(10, 0))
+	c.VehicleID = uuid.MustParse("f1000000-0000-0000-0000-0000000000ff")
+	_, _, err := svc.Book(context.Background(), c)
+	var nf *domain.NotFoundError
+	if !errors.As(err, &nf) || nf.Entity != "vehicle" || nf.ID != c.VehicleID || !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("err = %v, want a NotFoundError for the vehicle", err)
+	}
+	id := uuid.New()
+	if _, err := svc.Get(context.Background(), id); err == nil || err.Error() != "appointment "+id.String()+" does not exist" {
+		t.Errorf("Get: err = %v", err)
+	}
+}
+
+func TestNoCapacityNamesTheSlotAndCreatedAtIsWholeSeconds(t *testing.T) {
+	store := seed.Memory()
+	svc := booking.New(store, booking.WithClock(func() time.Time { return fixedNow.Add(1500 * time.Millisecond) }))
+	a := mustBook(t, svc, cmd(seed.TyreChange, mon(10, 0)))
+	if !a.CreatedAt.Equal(a.CreatedAt.Truncate(time.Second)) {
+		t.Errorf("created_at = %v, want whole seconds", a.CreatedAt)
+	}
+	_, _, err := svc.Book(context.Background(), tomCmd(seed.TyreChange, mon(10, 15)))
+	var noCap *domain.NoCapacityError
+	if !errors.As(err, &noCap) || !noCap.Slot.Start.Equal(mon(10, 15)) || !errors.Is(err, domain.ErrNoCapacity) {
+		t.Errorf("err = %v, want a NoCapacityError for 10:15", err)
 	}
 }

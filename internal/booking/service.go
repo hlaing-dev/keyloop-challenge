@@ -67,7 +67,7 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment
 	if appt, replayed, err := s.replayIfSeen(ctx, cmd); replayed || err != nil {
 		return appt, replayed, err
 	}
-	st, slot, err := s.validate(ctx, cmd)
+	dealer, st, slot, err := s.validate(ctx, cmd)
 	if err != nil {
 		return domain.Appointment{}, false, err
 	}
@@ -80,7 +80,7 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment
 		Slot:           slot,
 		CustomerID:     cmd.CustomerID,
 		IdempotencyKey: cmd.IdempotencyKey,
-		Pick:           s.allocate(cmd, st, slot),
+		Pick:           s.allocate(cmd, dealer, st, slot),
 	})
 	if errors.Is(err, domain.ErrDuplicateIdempotency) {
 		// An earlier or concurrent request with the same key already booked.
@@ -121,43 +121,49 @@ func (s *Service) replayStored(ctx context.Context, cmd BookCommand) (domain.App
 }
 
 // validate checks the request against the stored data and the opening hours
-// and returns the service type and the slot to book.
-func (s *Service) validate(ctx context.Context, cmd BookCommand) (domain.ServiceType, domain.Interval, error) {
+// and returns the dealership, the service type and the slot to book.
+func (s *Service) validate(ctx context.Context, cmd BookCommand) (domain.Dealership, domain.ServiceType, domain.Interval, error) {
 	dealer, st, err := s.loadAndValidate(ctx, cmd)
 	if err != nil {
 		s.metrics.BookingOutcome(outcomeOf(err))
-		return domain.ServiceType{}, domain.Interval{}, err
+		return domain.Dealership{}, domain.ServiceType{}, domain.Interval{}, err
 	}
 	slot := domain.Interval{Start: cmd.Start.UTC(), End: cmd.Start.UTC().Add(st.Duration)}
 	if !dealer.WithinOpeningHours(slot) {
 		s.metrics.BookingOutcome("outside_opening_hours")
-		return domain.ServiceType{}, domain.Interval{}, domain.ErrOutsideOpeningHours
+		return domain.Dealership{}, domain.ServiceType{}, domain.Interval{}, domain.ErrOutsideOpeningHours
 	}
-	return st, slot, nil
+	return dealer, st, slot, nil
 }
 
 // allocate returns the Pick step for Reserve: the first free qualified
 // technician and the first free bay, as a confirmed appointment.
-func (s *Service) allocate(cmd BookCommand, st domain.ServiceType, slot domain.Interval) func(domain.Capacity) (domain.Appointment, error) {
+//
+// CreatedAt is rounded to whole seconds before it is stored, so the response
+// to the booking and every later read return exactly the same value
+// (PostgreSQL keeps microseconds, Go's clock has nanoseconds).
+func (s *Service) allocate(cmd BookCommand, dealer domain.Dealership, st domain.ServiceType, slot domain.Interval) func(domain.Capacity) (domain.Appointment, error) {
 	return func(c domain.Capacity) (domain.Appointment, error) {
 		alloc, ok := domain.PickResources(c, st.RequiredSkill, slot)
 		if !ok {
-			return domain.Appointment{}, domain.ErrNoCapacity
+			return domain.Appointment{}, &domain.NoCapacityError{Slot: slot}
 		}
 		return domain.Appointment{
-			ID:             uuid.New(),
-			DealershipID:   cmd.DealershipID,
-			CustomerID:     cmd.CustomerID,
-			VehicleID:      cmd.VehicleID,
-			ServiceTypeID:  st.ID,
-			TechnicianID:   alloc.Technician.ID,
-			TechnicianName: alloc.Technician.Name,
-			BayID:          alloc.Bay.ID,
-			BayName:        alloc.Bay.Name,
-			Slot:           slot,
-			Status:         domain.StatusConfirmed,
-			IdempotencyKey: cmd.IdempotencyKey,
-			CreatedAt:      s.now().UTC(),
+			ID:                 uuid.New(),
+			DealershipID:       cmd.DealershipID,
+			DealershipTimeZone: dealer.Location.String(),
+			CustomerID:         cmd.CustomerID,
+			VehicleID:          cmd.VehicleID,
+			ServiceTypeID:      st.ID,
+			ServiceTypeName:    st.Name,
+			TechnicianID:       alloc.Technician.ID,
+			TechnicianName:     alloc.Technician.Name,
+			BayID:              alloc.Bay.ID,
+			BayName:            alloc.Bay.Name,
+			Slot:               slot,
+			Status:             domain.StatusConfirmed,
+			IdempotencyKey:     cmd.IdempotencyKey,
+			CreatedAt:          s.now().UTC().Truncate(time.Second),
 		}, nil
 	}
 }
@@ -204,15 +210,15 @@ func (s *Service) loadAndValidate(ctx context.Context, cmd BookCommand) (domain.
 	}
 	dealer, err := s.store.GetDealership(ctx, cmd.DealershipID)
 	if err != nil {
-		return domain.Dealership{}, domain.ServiceType{}, fmt.Errorf("dealership: %w", err)
+		return domain.Dealership{}, domain.ServiceType{}, named(err, "dealership", cmd.DealershipID)
 	}
 	st, err := s.store.GetServiceType(ctx, cmd.ServiceTypeID)
 	if err != nil {
-		return domain.Dealership{}, domain.ServiceType{}, fmt.Errorf("service type: %w", err)
+		return domain.Dealership{}, domain.ServiceType{}, named(err, "service type", cmd.ServiceTypeID)
 	}
 	v, err := s.store.GetVehicle(ctx, cmd.VehicleID)
 	if err != nil {
-		return domain.Dealership{}, domain.ServiceType{}, fmt.Errorf("vehicle: %w", err)
+		return domain.Dealership{}, domain.ServiceType{}, named(err, "vehicle", cmd.VehicleID)
 	}
 	if v.CustomerID != cmd.CustomerID {
 		return domain.Dealership{}, domain.ServiceType{}, domain.ErrVehicleNotOwned
@@ -231,29 +237,52 @@ func outcomeOf(err error) string {
 	}
 }
 
+// named turns a store's ErrNotFound into a NotFoundError that says what is
+// missing; other errors pass through.
+func named(err error, entity string, id uuid.UUID) error {
+	if errors.Is(err, domain.ErrNotFound) {
+		return &domain.NotFoundError{Entity: entity, ID: id}
+	}
+	return err
+}
+
+// AvailabilityResult is the answer to Availability: the bookable start times
+// plus what a client needs to show them (the dealership's time zone and the
+// length of the service).
+type AvailabilityResult struct {
+	TimeZone string
+	Duration time.Duration
+	Starts   []time.Time
+}
+
 // Availability lists bookable start times for a service type on a local
 // calendar date at a dealership.
-func (s *Service) Availability(ctx context.Context, dealershipID, serviceTypeID uuid.UUID, date time.Time) ([]time.Time, error) {
+func (s *Service) Availability(ctx context.Context, dealershipID, serviceTypeID uuid.UUID, date time.Time) (AvailabilityResult, error) {
 	dealer, err := s.store.GetDealership(ctx, dealershipID)
 	if err != nil {
-		return nil, fmt.Errorf("dealership: %w", err)
+		return AvailabilityResult{}, named(err, "dealership", dealershipID)
 	}
 	st, err := s.store.GetServiceType(ctx, serviceTypeID)
 	if err != nil {
-		return nil, fmt.Errorf("service type: %w", err)
+		return AvailabilityResult{}, named(err, "service type", serviceTypeID)
 	}
 	y, m, d := date.Date()
 	window := dealer.DayWindow(y, m, d)
 	capacity, err := s.store.LoadCapacity(ctx, dealer.ID, window)
 	if err != nil {
-		return nil, err
+		return AvailabilityResult{}, err
 	}
-	return domain.AvailableStarts(dealer, y, m, d, st, capacity, s.slotStep, s.now()), nil
+	return AvailabilityResult{
+		TimeZone: dealer.Location.String(),
+		Duration: st.Duration,
+		Starts:   domain.AvailableStarts(dealer, y, m, d, st, capacity, s.slotStep, s.now()),
+	}, nil
 }
 
 // Get returns one appointment.
 func (s *Service) Get(ctx context.Context, id uuid.UUID) (domain.Appointment, error) {
-	return s.store.GetAppointment(ctx, id)
+	a, err := s.store.GetAppointment(ctx, id)
+	return a, named(err, "appointment", id)
 }
 
 // Cancel cancels a confirmed appointment and frees its resources.
@@ -262,5 +291,5 @@ func (s *Service) Cancel(ctx context.Context, id uuid.UUID) (domain.Appointment,
 	if err == nil {
 		s.log.InfoContext(ctx, "appointment cancelled", "appointment_id", id)
 	}
-	return a, err
+	return a, named(err, "appointment", id)
 }

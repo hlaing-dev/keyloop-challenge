@@ -85,20 +85,20 @@ paths:
         '409':
           description: 'no_capacity: no qualified technician and bay are both free; vehicle_already_booked: the vehicle already has a confirmed appointment overlapping this time'
           content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '422':
           description: 'Business rule violated: outside_opening_hours, start_in_past, vehicle_not_owned_by_customer, idempotency_key_reused'
           content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503':
           description: 'temporarily_unavailable: no writer slot within 2 seconds, the dealership lock not free within 2 more, or a statement ran past 5 seconds (capacity may still be free); retry after Retry-After seconds (same Idempotency-Key is safe)'
           headers:
             Retry-After: { schema: { type: integer, example: 1 } }
           content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '500': { $ref: '#/components/responses/Internal' }
 
   /v1/appointments/{id}:
@@ -135,8 +135,8 @@ paths:
         '409':
           description: already_cancelled
           content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '500': { $ref: '#/components/responses/Internal' }
 
@@ -175,27 +175,27 @@ components:
 
   responses:
     BadRequest:
-      description: 'invalid_json or validation_failed (see fields)'
+      description: 'invalid_json, or validation_failed with one entry per invalid input in errors'
       content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     Unavailable:
       description: 'temporarily_unavailable: the service is busy or a database statement timed out; retry after Retry-After seconds'
       headers:
         Retry-After: { schema: { type: integer, example: 1 } }
       content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     Internal:
       description: 'internal: unexpected error; the details are in the server log, not in the response'
       content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
     NotFound:
       description: 'not_found (also returned, with the same JSON envelope, for unknown routes; a wrong method gets 405 method_not_allowed with an Allow header)'
       content:
-        application/json:
-          schema: { $ref: '#/components/schemas/Error' }
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
 
   schemas:
     BookRequest:
@@ -216,43 +216,67 @@ components:
         name: { type: string }
 
     Appointment:
+      description: The one representation of an appointment. Booking (201), reading (200) and cancelling (200) return exactly this.
       type: object
       properties:
         id: { type: string, format: uuid }
         status: { type: string, enum: [confirmed, cancelled] }
-        dealership_id: { type: string, format: uuid }
+        dealership:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            time_zone: { type: string, example: Europe/London, description: 'IANA time zone, for showing times in local time.' }
         customer_id: { type: string, format: uuid }
         vehicle_id: { type: string, format: uuid }
-        service_type_id: { type: string, format: uuid }
+        service_type:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            name: { type: string, example: Oil change }
+            duration_minutes: { type: integer, example: 60 }
         technician: { $ref: '#/components/schemas/Resource' }
         service_bay: { $ref: '#/components/schemas/Resource' }
         start_time: { type: string, format: date-time }
         end_time: { type: string, format: date-time, description: start_time + service duration (exclusive). }
-        created_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time, description: Whole seconds. }
 
     Availability:
       type: object
       properties:
         dealership_id: { type: string, format: uuid }
+        time_zone: { type: string, example: Europe/London }
         service_type_id: { type: string, format: uuid }
+        duration_minutes: { type: integer, example: 60 }
         date: { type: string, format: date }
         available_start_times:
           type: array
           items: { type: string, format: date-time }
 
-    Error:
+    Problem:
+      description: 'RFC 9457 problem details, served as application/problem+json. Each code is documented in docs/errors.md.'
       type: object
+      required: [type, title, status, code]
       properties:
-        error:
-          type: object
-          required: [code, message]
-          properties:
-            code:
-              type: string
-              enum: [invalid_json, validation_failed, not_found, no_capacity, already_cancelled, vehicle_already_booked,
-                     outside_opening_hours, start_in_past, vehicle_not_owned_by_customer,
-                     idempotency_key_reused, temporarily_unavailable, method_not_allowed, not_ready, internal]
-            message: { type: string }
-            fields:
-              type: object
-              additionalProperties: { type: string }
+        type: { type: string, format: uri, example: 'https://github.com/hlaing-dev/keyloop-challenge/blob/main/docs/errors.md#no_capacity' }
+        title: { type: string, example: No capacity }
+        status: { type: integer, example: 409 }
+        detail: { type: string, description: What happened this time. For people; do not parse. }
+        code:
+          type: string
+          description: Stable machine-readable code; clients switch on this.
+          enum: [invalid_json, validation_failed, not_found, method_not_allowed, no_capacity, already_cancelled,
+                 vehicle_already_booked, outside_opening_hours, start_in_past, vehicle_not_owned_by_customer,
+                 idempotency_key_reused, temporarily_unavailable, not_ready, internal]
+        errors:
+          type: array
+          description: validation_failed only. One entry per invalid input.
+          items:
+            type: object
+            required: [detail]
+            properties:
+              pointer: { type: string, example: '#/start_time', description: JSON Pointer into the request body. }
+              parameter: { type: string, example: id, description: Path or query parameter. }
+              header: { type: string, example: Idempotency-Key }
+              detail: { type: string }
+        conflicting_appointment_id: { type: string, format: uuid, description: 'vehicle_already_booked only: the appointment that blocks the booking.' }
+        request_id: { type: string, description: Same as the X-Request-ID response header. }

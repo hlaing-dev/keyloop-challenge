@@ -4,6 +4,7 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -24,6 +25,41 @@ var (
 	ErrIdempotencyMismatch  = errors.New("idempotency key was already used with a different request")
 	ErrDuplicateIdempotency = errors.New("idempotency key already exists")
 )
+
+// Typed errors carry the details a client needs to act. Each matches its
+// sentinel with errors.Is, so callers can still check the sentinel.
+
+// NotFoundError names the missing entity, for example "dealership".
+type NotFoundError struct {
+	Entity string
+	ID     uuid.UUID
+}
+
+func (e *NotFoundError) Error() string        { return fmt.Sprintf("%s %s does not exist", e.Entity, e.ID) }
+func (e *NotFoundError) Is(target error) bool { return target == ErrNotFound }
+
+// NoCapacityError is ErrNoCapacity for a specific slot.
+type NoCapacityError struct{ Slot Interval }
+
+func (e *NoCapacityError) Error() string {
+	return fmt.Sprintf("no qualified technician and service bay are both free from %s to %s",
+		e.Slot.Start.UTC().Format(time.RFC3339), e.Slot.End.UTC().Format(time.RFC3339))
+}
+func (e *NoCapacityError) Is(target error) bool { return target == ErrNoCapacity }
+
+// VehicleBookedError is ErrVehicleAlreadyBooked with the appointment the
+// vehicle already has. That appointment belongs to the same customer (the
+// vehicle's owner), so returning it reveals nothing about anyone else.
+type VehicleBookedError struct {
+	AppointmentID uuid.UUID
+	Slot          Interval
+}
+
+func (e *VehicleBookedError) Error() string {
+	return fmt.Sprintf("the vehicle already has confirmed appointment %s from %s to %s", e.AppointmentID,
+		e.Slot.Start.UTC().Format(time.RFC3339), e.Slot.End.UTC().Format(time.RFC3339))
+}
+func (e *VehicleBookedError) Is(target error) bool { return target == ErrVehicleAlreadyBooked }
 
 // Interval is a half-open time range [Start, End). Back-to-back intervals
 // (one ends exactly when the next starts) do not overlap.
@@ -179,17 +215,21 @@ const (
 
 // Appointment is a confirmed (or cancelled) booking.
 type Appointment struct {
-	ID             uuid.UUID
-	DealershipID   uuid.UUID
-	CustomerID     uuid.UUID
-	VehicleID      uuid.UUID
-	ServiceTypeID  uuid.UUID
-	TechnicianID   uuid.UUID
-	TechnicianName string
-	BayID          uuid.UUID
-	BayName        string
-	Slot           Interval
-	Status         string
-	IdempotencyKey string
-	CreatedAt      time.Time
+	ID            uuid.UUID
+	DealershipID  uuid.UUID
+	CustomerID    uuid.UUID
+	VehicleID     uuid.UUID
+	ServiceTypeID uuid.UUID
+	// ServiceTypeName and DealershipTimeZone are read along with the
+	// appointment so a client can show it without further calls.
+	ServiceTypeName    string
+	DealershipTimeZone string
+	TechnicianID       uuid.UUID
+	TechnicianName     string
+	BayID              uuid.UUID
+	BayName            string
+	Slot               Interval
+	Status             string
+	IdempotencyKey     string
+	CreatedAt          time.Time
 }

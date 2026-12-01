@@ -98,6 +98,13 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Where I disagreed:** it suggested dropping `appointment_vehicle_idx` as redundant. I kept it: the GiST index only covers confirmed rows, and the foreign key check needs all rows.
 - **Verified:** full suite against PostgreSQL with `-race`, concurrency tests repeated 10 times, staticcheck and govulncheck clean, demo script and the live race re-run on a fresh Docker stack. Coverage 89.7% of statements in `internal/...`, including PostgreSQL.
 
+## API responses: from working to production-grade
+
+- **What I noticed:** watching the demo output, the error responses looked home-made (`{"error":{"code","message"}}`), the same booking returned `created_at` with nanoseconds when created and microseconds when read, and a client needed extra calls to show a booking (no service name, no time zone).
+- **Decided:** keep success responses as the bare resource (as Stripe, GitHub and Google do) and move errors to the public standard, RFC 9457 Problem Details, done properly: `type` links to real documentation (`docs/errors.md`), `detail` describes this occurrence, a stable `code`, the `request_id`, and JSON Pointers for validation errors. One representation of an appointment for create, read and cancel.
+- **Fix:** typed domain errors carry the specifics (which entity is missing, which slot is full, which appointment blocks the vehicle); `created_at` is rounded to whole seconds before it is stored; the demo script now prints real HTTP exchanges instead of trimmed fields.
+- **Verified:** a test compares the booking response and a later read byte for byte; a real-PostgreSQL test with a nanosecond clock fails if the rounding is removed (the first version of that test used a clock at exactly midnight and could not catch it, so I changed it); a test fails if any error code lacks a section in `docs/errors.md`.
+
 ## End-to-end verification
 
-- `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: 89.7% of statements in `internal/...` (after the fixes below and above).
+- `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: 91.1% of statements in `internal/...` (after the fixes above).

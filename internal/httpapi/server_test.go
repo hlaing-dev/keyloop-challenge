@@ -1,12 +1,14 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,9 +72,27 @@ func do(t *testing.T, method, url, body string, hdr map[string]string) (*http.Re
 }
 
 func errCode(body map[string]any) string {
-	e, _ := body["error"].(map[string]any)
-	c, _ := e["code"].(string)
+	c, _ := body["code"].(string)
 	return c
+}
+
+// problemFields returns the "where" of each entry in an RFC 9457 errors list:
+// "#/name" for the body, "param:name" or "header:name".
+func problemFields(body map[string]any) []string {
+	var out []string
+	list, _ := body["errors"].([]any)
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		switch {
+		case m["pointer"] != nil:
+			out = append(out, m["pointer"].(string))
+		case m["parameter"] != nil:
+			out = append(out, "param:"+m["parameter"].(string))
+		case m["header"] != nil:
+			out = append(out, "header:"+m["header"].(string))
+		}
+	}
+	return out
 }
 
 func TestBookGetCancelFlow(t *testing.T) {
@@ -194,9 +214,8 @@ func TestAvailabilityEndpoint(t *testing.T) {
 	if resp.StatusCode != 400 {
 		t.Errorf("bad query: %d %v", resp.StatusCode, body)
 	}
-	fields := body["error"].(map[string]any)["fields"].(map[string]any)
-	if _, ok := fields["service_type_id"]; !ok {
-		t.Errorf("expected service_type_id field error, got %v", fields)
+	if f := problemFields(body); !slices.Contains(f, "param:service_type_id") || !slices.Contains(f, "param:date") {
+		t.Errorf("expected service_type_id and date parameter errors, got %v", f)
 	}
 }
 
@@ -258,7 +277,7 @@ func TestUnknownRouteAndWrongMethodAreJSON(t *testing.T) {
 	ts := newServer(t)
 
 	resp, body := do(t, "GET", ts.URL+"/v1/nope", "", nil)
-	if resp.StatusCode != http.StatusNotFound || errCode(body) != "not_found" || resp.Header.Get("Content-Type") != "application/json" {
+	if resp.StatusCode != http.StatusNotFound || errCode(body) != "not_found" || resp.Header.Get("Content-Type") != "application/problem+json" {
 		t.Errorf("unknown route: %d %v %q", resp.StatusCode, body, resp.Header.Get("Content-Type"))
 	}
 
@@ -274,9 +293,8 @@ func TestUnknownRouteAndWrongMethodAreJSON(t *testing.T) {
 func TestStartTimeMustBeAWholeMinute(t *testing.T) {
 	ts := newServer(t)
 	resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:30Z"), nil)
-	fields, _ := body["error"].(map[string]any)["fields"].(map[string]any)
-	if resp.StatusCode != http.StatusBadRequest || fields["start_time"] == nil {
-		t.Errorf("got %d %v, want 400 with a start_time field error", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusBadRequest || !slices.Equal(problemFields(body), []string{"#/start_time"}) {
+		t.Errorf("got %d %v, want 400 with a #/start_time error", resp.StatusCode, body)
 	}
 }
 
@@ -293,5 +311,93 @@ func TestPanicInServiceReturnsJSON500(t *testing.T) {
 	resp, body := do(t, "GET", ts.URL+"/v1/appointments/"+uuid.NewString(), "", nil)
 	if resp.StatusCode != http.StatusInternalServerError || errCode(body) != "internal" {
 		t.Errorf("got %d %v", resp.StatusCode, body)
+	}
+}
+
+// Errors follow RFC 9457: problem+json, a documented type per code, a
+// specific detail, and the request ID that matches the server log.
+func TestErrorsAreProblemDetails(t *testing.T) {
+	ts := newServer(t)
+	missing := "00000000-0000-0000-0000-000000000000"
+	resp, body := do(t, "GET", ts.URL+"/v1/appointments/"+missing, "", map[string]string{"X-Request-ID": "trace-42"})
+	if resp.Header.Get("Content-Type") != "application/problem+json" {
+		t.Errorf("Content-Type = %q", resp.Header.Get("Content-Type"))
+	}
+	want := map[string]any{
+		"type":       "https://github.com/hlaing-dev/keyloop-challenge/blob/main/docs/errors.md#not_found",
+		"title":      "Not found",
+		"status":     float64(404),
+		"detail":     "Appointment " + missing + " does not exist.",
+		"code":       "not_found",
+		"request_id": "trace-42",
+	}
+	for k, v := range want {
+		if body[k] != v {
+			t.Errorf("%s = %v, want %v", k, body[k], v)
+		}
+	}
+}
+
+func TestValidationErrorsPointAtEachInput(t *testing.T) {
+	ts := newServer(t)
+	resp, body := do(t, "POST", ts.URL+"/v1/appointments",
+		`{"dealership_id":"x","customer_id":"`+seed.CustomerJane.String()+`","vehicle_id":"`+seed.VehicleJane.String()+
+			`","service_type_id":"`+seed.OilChange.String()+`","start_time":"2026-12-07T10:00:30Z"}`,
+		map[string]string{"Idempotency-Key": strings.Repeat("k", 129)})
+	if resp.StatusCode != 400 || errCode(body) != "validation_failed" || body["detail"] != "3 inputs are invalid." {
+		t.Fatalf("got %d %v", resp.StatusCode, body)
+	}
+	if got := problemFields(body); !slices.Equal(got, []string{"#/dealership_id", "#/start_time", "header:Idempotency-Key"}) {
+		t.Errorf("errors point at %v", got)
+	}
+	resp, body = do(t, "GET", ts.URL+"/v1/appointments/not-a-uuid", "", nil)
+	if resp.StatusCode != 400 || !slices.Equal(problemFields(body), []string{"param:id"}) {
+		t.Errorf("bad path id: %d %v", resp.StatusCode, body)
+	}
+}
+
+// A vehicle clash names the appointment that blocks it.
+func TestVehicleClashNamesTheConflictingAppointment(t *testing.T) {
+	ts := newServer(t)
+	_, first := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"), nil)
+	resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:30:00Z"), nil)
+	if resp.StatusCode != 409 || body["conflicting_appointment_id"] != first["id"] {
+		t.Fatalf("got %d %v, want conflicting_appointment_id %v", resp.StatusCode, body, first["id"])
+	}
+	if d, _ := body["detail"].(string); !strings.Contains(d, "2026-12-07T10:00:00Z") || !strings.Contains(d, "2026-12-07T11:00:00Z") {
+		t.Errorf("detail = %q, want the conflicting times", d)
+	}
+}
+
+// One resource, one representation: the response to the booking, a later
+// read and the list of fields are exactly the same.
+func TestBookAndGetReturnTheSameRepresentation(t *testing.T) {
+	ts := newServer(t)
+	raw := func(method, url, body string) []byte {
+		req, _ := http.NewRequest(method, url, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return b
+	}
+	created := raw("POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"))
+	var a map[string]any
+	if err := json.Unmarshal(created, &a); err != nil {
+		t.Fatal(err)
+	}
+	read := raw("GET", ts.URL+"/v1/appointments/"+a["id"].(string), "")
+	if !bytes.Equal(created, read) {
+		t.Errorf("POST and GET differ:\n%s\n%s", created, read)
+	}
+	st := a["service_type"].(map[string]any)
+	if a["dealership"].(map[string]any)["time_zone"] != "Europe/London" || st["name"] != "Oil change" || st["duration_minutes"] != float64(60) {
+		t.Errorf("appointment = %v", a)
+	}
+	if c := a["created_at"].(string); strings.Contains(c, ".") {
+		t.Errorf("created_at = %q, want whole seconds", c)
 	}
 }

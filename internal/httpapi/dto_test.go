@@ -5,7 +5,20 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 )
+
+// has reports whether errs points at f: "#/name" (body), "param:name" or
+// "header:name".
+func has(errs fieldErrors, f string) bool {
+	for _, e := range errs {
+		if e.Pointer == f || "param:"+e.Parameter == f || "header:"+e.Header == f {
+			return true
+		}
+	}
+	return false
+}
 
 func validBookRequest() bookRequest {
 	return bookRequest{
@@ -26,12 +39,12 @@ func TestBookRequestToCommand(t *testing.T) {
 	}{
 		{name: "valid", mod: func(*bookRequest) {}},
 		{name: "offset time is accepted", mod: func(r *bookRequest) { r.StartTime = "2026-12-07T17:00:00+07:00" }},
-		{name: "every bad field is reported at once", mod: func(r *bookRequest) {
+		{name: "every bad field is reported at once, as JSON Pointers into the body", mod: func(r *bookRequest) {
 			*r = bookRequest{DealershipID: "x", CustomerID: "", VehicleID: "1", ServiceTypeID: "nope", StartTime: "tomorrow"}
-		}, badFields: []string{"dealership_id", "customer_id", "vehicle_id", "service_type_id", "start_time"}},
-		{name: "seconds are rejected", mod: func(r *bookRequest) { r.StartTime = "2026-12-07T10:00:30Z" }, badFields: []string{"start_time"}},
-		{name: "sub-second precision is rejected", mod: func(r *bookRequest) { r.StartTime = "2026-12-07T10:00:00.5Z" }, badFields: []string{"start_time"}},
-		{name: "idempotency key too long", mod: func(*bookRequest) {}, key: strings.Repeat("k", 129), badFields: []string{"Idempotency-Key"}},
+		}, badFields: []string{"#/dealership_id", "#/customer_id", "#/vehicle_id", "#/service_type_id", "#/start_time"}},
+		{name: "seconds are rejected", mod: func(r *bookRequest) { r.StartTime = "2026-12-07T10:00:30Z" }, badFields: []string{"#/start_time"}},
+		{name: "sub-second precision is rejected", mod: func(r *bookRequest) { r.StartTime = "2026-12-07T10:00:00.5Z" }, badFields: []string{"#/start_time"}},
+		{name: "idempotency key too long is reported against the header", mod: func(*bookRequest) {}, key: strings.Repeat("k", 129), badFields: []string{"header:Idempotency-Key"}},
 		{name: "idempotency key at the limit", mod: func(*bookRequest) {}, key: strings.Repeat("k", 128)},
 	}
 	for _, tt := range tests {
@@ -43,7 +56,7 @@ func TestBookRequestToCommand(t *testing.T) {
 				t.Fatalf("errors = %v, want fields %v", errs, tt.badFields)
 			}
 			for _, f := range tt.badFields {
-				if errs[f] == "" {
+				if !has(errs, f) {
 					t.Errorf("missing error for %s in %v", f, errs)
 				}
 			}
@@ -70,19 +83,19 @@ func TestParseAvailabilityQuery(t *testing.T) {
 		t.Fatalf("got %+v, %v", q, errs)
 	}
 	_, errs = parseAvailabilityQuery("x", url.Values{"date": {"07/12/2026"}})
-	for _, f := range []string{"id", "service_type_id", "date"} {
-		if errs[f] == "" {
+	for _, f := range []string{"param:id", "param:service_type_id", "param:date"} {
+		if !has(errs, f) {
 			t.Errorf("missing error for %s in %v", f, errs)
 		}
 	}
 }
 
 func TestAvailabilityResponseIsNeverNullAndAlwaysUTC(t *testing.T) {
-	if got := newAvailabilityResponse(availabilityQuery{}, nil).Slots; got == nil || len(got) != 0 {
+	if got := newAvailabilityResponse(availabilityQuery{}, booking.AvailabilityResult{}).Slots; got == nil || len(got) != 0 {
 		t.Errorf("slots = %#v, want empty non-nil slice", got)
 	}
 	la, _ := time.LoadLocation("America/Los_Angeles")
-	got := newAvailabilityResponse(availabilityQuery{}, []time.Time{time.Date(2026, 12, 7, 9, 0, 0, 0, la)}).Slots[0]
+	got := newAvailabilityResponse(availabilityQuery{}, booking.AvailabilityResult{Starts: []time.Time{time.Date(2026, 12, 7, 9, 0, 0, 0, la)}}).Slots[0]
 	if got.Location() != time.UTC || got.Hour() != 17 {
 		t.Errorf("slot = %v, want 17:00 UTC", got)
 	}

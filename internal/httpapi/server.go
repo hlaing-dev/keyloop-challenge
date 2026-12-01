@@ -25,7 +25,7 @@ type BookingService interface {
 	Book(ctx context.Context, cmd booking.BookCommand) (appt domain.Appointment, replayed bool, err error)
 	Get(ctx context.Context, id uuid.UUID) (domain.Appointment, error)
 	Cancel(ctx context.Context, id uuid.UUID) (domain.Appointment, error)
-	Availability(ctx context.Context, dealershipID, serviceTypeID uuid.UUID, date time.Time) ([]time.Time, error)
+	Availability(ctx context.Context, dealershipID, serviceTypeID uuid.UUID, date time.Time) (booking.AvailabilityResult, error)
 }
 
 // Pinger reports database readiness.
@@ -70,10 +70,11 @@ func (s *Server) jsonFallback(mux *http.ServeMux) http.Handler {
 		probe := &statusProbe{header: w.Header()}
 		h.ServeHTTP(probe, r)
 		if probe.status == http.StatusMethodNotAllowed {
-			s.writeError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for this path")
+			s.writeProblem(w, r, http.StatusMethodNotAllowed, "method_not_allowed",
+				"Method "+r.Method+" is not allowed on this path; the Allow header lists the methods that are.", nil)
 			return
 		}
-		s.writeError(w, r, http.StatusNotFound, "not_found", "no such route")
+		s.writeProblem(w, r, http.StatusNotFound, "not_found", "No such route: "+r.Method+" "+r.URL.Path+".", nil)
 	})
 }
 

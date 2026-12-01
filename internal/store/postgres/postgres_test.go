@@ -703,3 +703,31 @@ func TestMigrateWaitsForAnotherReplicaBeyondLockTimeout(t *testing.T) {
 		t.Fatalf("Migrate while another replica held the lock: %v", err)
 	}
 }
+
+// A vehicle clash on the real database names the appointment that blocks it,
+// and an appointment reads back exactly as the booking returned it (whole
+// seconds, time zone and service name included).
+func TestVehicleClashAndReadBackOnPostgres(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	// A clock with nanoseconds, like production: PostgreSQL keeps only
+	// microseconds, so an unrounded created_at would read back differently.
+	s := booking.New(store, booking.WithClock(func() time.Time { return time.Date(2026, 12, 1, 9, 0, 0, 123456789, time.UTC) }))
+	first, _, err := s.Book(ctx, cmd(seed.OilChange, mon(10, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetAppointment(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.CreatedAt.Equal(first.CreatedAt) || got.DealershipTimeZone != "Europe/London" || got.ServiceTypeName != "Oil change" {
+		t.Errorf("read back %+v, booked %+v", got, first)
+	}
+
+	_, _, err = s.Book(ctx, cmd(seed.OilChange, mon(10, 30)))
+	var booked *domain.VehicleBookedError
+	if !errors.As(err, &booked) || booked.AppointmentID != first.ID || !booked.Slot.Start.Equal(mon(10, 0)) {
+		t.Errorf("err = %v, want VehicleBookedError naming %s", err, first.ID)
+	}
+}

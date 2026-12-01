@@ -79,10 +79,15 @@ ALTER TABLE appointment ADD CONSTRAINT no_vehicle_overlap
 |---|---|---|---|
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | List start times on that local date where a qualified technician and a bay are both free (30-minute grid). | 200 | 400, 404 |
 | `POST /v1/appointments` | Book: `{dealership_id, customer_id, vehicle_id, service_type_id, start_time}`. Optional `Idempotency-Key` header (per customer). Whole-minute start times. | 201 + appointment | 400, 404, 409 `no_capacity` or `vehicle_already_booked`, 422 `outside_opening_hours`, 503 `temporarily_unavailable` |
-| `GET /v1/appointments/{id}` | Read a booking. | 200 | 404 |
+| `GET /v1/appointments/{id}` | Read a booking. | 200 | 400, 404 |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources. | 200 | 400, 404, 409 already cancelled |
 | `GET /healthz`, `GET /readyz` | Liveness, readiness (DB ping). | 200 | 503 |
 | `GET /metrics` | Prometheus metrics. | 200 | |
+
+Response conventions:
+
+- **Success is the resource itself**, with no envelope; clients check the HTTP status. Booking (201, with `Location`), reading (200) and cancelling (200) return exactly the same representation of an appointment, including the dealership's time zone and the service name and duration, so a client can show it without further calls. `created_at` is stored in whole seconds so every read returns the same value as the booking did.
+- **Errors follow RFC 9457** (`application/problem+json`): a `type` link to [`errors.md`](errors.md), a stable `code` for clients to switch on, a `detail` about this occurrence (which entity is missing, which slot is full, which appointment the vehicle already has), and the `request_id` that finds the request in the logs. Validation errors list every invalid input with a JSON Pointer, parameter or header name. A test checks that every code has a section in `errors.md`.
 
 ## 6. Data flow: booking a slot
 

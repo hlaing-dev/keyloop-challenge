@@ -40,7 +40,8 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			if p := recover(); p != nil {
 				s.log.ErrorContext(ctx, "panic", "panic", p)
 				if !rec.wrote {
-					s.writeError(rec, r, http.StatusInternalServerError, "internal", "internal server error")
+					s.writeProblem(rec, r, http.StatusInternalServerError, "internal",
+						"An unexpected error occurred. Quote the request_id when you report it.", nil)
 				}
 			}
 			s.observe(r, rec.statusCode(), time.Since(start))
