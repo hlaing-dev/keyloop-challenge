@@ -40,20 +40,24 @@ type Pinger interface {
 
 // Server holds the handler dependencies.
 type Server struct {
-	svc     BookingService
-	db      Pinger
-	log     *slog.Logger
-	metrics *Metrics
+	svc            BookingService
+	db             Pinger
+	log            *slog.Logger
+	metrics        *Metrics
+	allowedOrigins []string // CORS; empty means off
 }
 
 // New builds the HTTP handler with routes and middleware.
-func New(svc BookingService, db Pinger, log *slog.Logger, metrics *Metrics) http.Handler {
+func New(svc BookingService, db Pinger, log *slog.Logger, metrics *Metrics, opts ...Option) http.Handler {
 	s := &Server{svc: svc, db: db, log: log, metrics: metrics}
+	for _, o := range opts {
+		o(s)
+	}
 	mux := http.NewServeMux()
 	for _, rt := range s.routes() {
 		mux.Handle(rt.pattern, rt.handler)
 	}
-	return s.middleware(s.jsonFallback(mux))
+	return s.middleware(s.cors(s.jsonFallback(mux)))
 }
 
 type route struct {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -62,5 +63,21 @@ func TestDocsPage(t *testing.T) {
 	onDisk, _ := os.ReadFile("../../api/openapi.yaml")
 	if spec.Header.Get("Content-Type") != "application/yaml" || !bytes.Equal(served, onDisk) {
 		t.Error("/openapi.yaml must serve api/openapi.yaml exactly")
+	}
+}
+
+// /docs rewrites the default server port to its own; the regex it uses must
+// match the contract exactly once, or "Try it out" would call another port.
+func TestDocsPortRewriteMatchesTheContract(t *testing.T) {
+	m := regexp.MustCompile(`spec\.replace\(/(.+?)/,`).FindStringSubmatch(docsInit)
+	if m == nil {
+		t.Fatal("docs init script has no spec.replace(/…/) call")
+	}
+	spec, err := os.ReadFile("../../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(regexp.MustCompile(m[1]).FindAllIndex(spec, -1)); n != 1 {
+		t.Errorf("the docs regex %q matches %d times in api/openapi.yaml, want exactly 1", m[1], n)
 	}
 }

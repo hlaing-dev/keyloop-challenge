@@ -89,7 +89,7 @@ ALTER TABLE appointment ADD CONSTRAINT no_vehicle_overlap
 | `GET /healthz`, `GET /readyz` | Liveness, readiness (DB ping). | 200 | 503 |
 | `GET /metrics` | Prometheus metrics. | 200 | |
 
-The contract is served by the API at `/openapi.yaml` and as interactive documentation at `/docs` (Swagger UI, pinned to one version with Subresource Integrity hashes and a strict Content-Security-Policy; same origin, so no CORS is needed). A test checks every registered route is in the contract. CORS for other origins is not enabled: allowed origins would be configuration in production, never `*`.
+The contract is served by the API at `/openapi.yaml` and as interactive documentation at `/docs` (Swagger UI, pinned to one version with Subresource Integrity hashes and a strict Content-Security-Policy; same origin, so no CORS is needed). A test checks every registered route is in the contract. Browser tools on other origins (an editor's Swagger preview, a local frontend) are allowed by CORS only for the origins listed in `CORS_ALLOWED_ORIGINS`: docker-compose lists `http://localhost:*` and `http://127.0.0.1:*` for local work; production lists its real frontends and never `*`; with nothing configured, CORS is off. The contract's first server is `http://localhost:{port}`, so a tool can point at whatever port the API runs on; `/docs` fills in its own port.
 
 Reads use the same indexes as the writes: the customer list uses the unique `(customer_id, idempotency_key)` index, and the day schedule a GiST index on `(dealership_id, slot)` (migration 005). Every list is wrapped in a named field (`{"appointments": [...]}`), never a bare array, so fields can be added later without breaking clients.
 

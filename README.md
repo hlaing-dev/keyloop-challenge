@@ -15,7 +15,7 @@ make run          # builds the image, starts Postgres + API on http://localhost:
 make smoke        # runs the end-to-end cURL walkthrough against it
 ```
 
-Then open **http://localhost:8080/docs** to try every endpoint in the browser (Swagger UI, "Try it out"). The page is served by the API itself, so it works on any port without CORS; the contract it reads is at `/openapi.yaml`.
+Then open **http://localhost:8080/docs** to try every endpoint in the browser (Swagger UI, "Try it out"). The page is served by the API itself and calls the port it was opened on; the contract it reads is at `/openapi.yaml`. An editor's OpenAPI preview works too: choose the `http://localhost:{port}` server and enter the port. Local browser tools are allowed by CORS through `CORS_ALLOWED_ORIGINS` in docker-compose (localhost only; never `*`).
 
 If port 8080 is taken: `API_PORT=8090 make run`, then `API=http://localhost:8090 make smoke` and http://localhost:8090/docs.
 

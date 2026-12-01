@@ -8,10 +8,13 @@ info:
     service duration. Times are RFC 3339; responses are always UTC.
     Intervals are half-open [start, end): back-to-back bookings do not clash.
 servers:
+  - url: http://localhost:{port}
+    description: Local API started with make run (8080 by default; use the port you set with API_PORT)
+    variables:
+      port:
+        default: '8080'
   - url: /
-    description: The server this document is served from (use this in /docs)
-  - url: http://localhost:8080
-    description: Local, default port of make run
+    description: The server this document is served from (for /docs)
 tags:
   - name: reference data
     description: What a client needs before it can book.
@@ -98,7 +101,8 @@ paths:
           in: query
           required: true
           description: Calendar date in the dealership's local time zone.
-          schema: { type: string, format: date, example: '2030-01-07' }
+          schema: { type: string, format: date }
+          example: '2030-01-07'
         - name: status
           in: query
           required: false
@@ -160,11 +164,13 @@ paths:
           in: query
           required: true
           schema: { type: string, format: uuid }
+          example: a1000000-0000-0000-0000-000000000001
         - name: date
           in: query
           required: true
           description: Calendar date in the dealership's local time zone.
-          schema: { type: string, format: date, example: '2030-01-07' }
+          schema: { type: string, format: date }
+          example: '2030-01-07'
       responses:
         '200':
           description: Available start times
@@ -311,21 +317,26 @@ paths:
 
 components:
   parameters:
+    # The examples are the demo data (SEED_DEMO_DATA), so "Try it out" works
+    # without typing anything.
     DealershipId:
       name: id
       in: path
       required: true
       schema: { type: string, format: uuid }
+      example: d1000000-0000-0000-0000-000000000001
     CustomerId:
       name: id
       in: path
       required: true
       schema: { type: string, format: uuid }
+      example: c1000000-0000-0000-0000-000000000001
     AppointmentId:
       name: id
       in: path
       required: true
       schema: { type: string, format: uuid }
+      example: 0a000000-0000-0000-0000-000000000001
 
   responses:
     BadRequest:

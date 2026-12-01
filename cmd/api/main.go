@@ -73,7 +73,7 @@ func run(log *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           httpapi.New(svc, store, log, metrics),
+		Handler:           httpapi.New(svc, store, log, metrics, httpapi.WithAllowedOrigins(httpapi.ParseAllowedOrigins(os.Getenv("CORS_ALLOWED_ORIGINS")))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

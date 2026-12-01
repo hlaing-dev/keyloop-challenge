@@ -35,7 +35,14 @@ const docsPage = `<!doctype html>
 `
 
 // Kept out of the page so the Content-Security-Policy needs no inline script.
-const docsInit = `window.ui = SwaggerUIBundle({ url: "/openapi.yaml", dom_id: "#swagger-ui", deepLinking: true });
+// The contract's first server is http://localhost:{port}; here its default
+// port becomes the port serving this page, so "Try it
+// out" always calls this API, whatever API_PORT is.
+const docsInit = `window.ui = SwaggerUIBundle({ dom_id: "#swagger-ui", deepLinking: true });
+fetch("/openapi.yaml").then(function (r) { return r.text(); }).then(function (spec) {
+  var port = location.port || (location.protocol === "https:" ? "443" : "80");
+  window.ui.specActions.updateSpec(spec.replace(/default: '\d+'/, "default: '" + port + "'"));
+});
 `
 
 const docsCSP = "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; " +
