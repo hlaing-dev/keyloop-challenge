@@ -731,3 +731,68 @@ func TestVehicleClashAndReadBackOnPostgres(t *testing.T) {
 		t.Errorf("err = %v, want VehicleBookedError naming %s", err, first.ID)
 	}
 }
+
+func TestReferenceDataOnPostgres(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	ds, err := store.ListDealerships(ctx)
+	if err != nil || len(ds) == 0 || ds[0].Opens.String() != "08:00" || ds[0].Location.String() != "Europe/London" {
+		t.Fatalf("dealerships = %+v, %v", ds, err)
+	}
+	sts, err := store.ListServiceTypes(ctx)
+	if err != nil || len(sts) != 4 || sts[0].Name != "Annual service" || sts[0].Duration != 2*time.Hour {
+		t.Errorf("service types = %+v, %v", sts, err)
+	}
+	vs, err := store.ListVehicles(ctx, seed.CustomerTom)
+	if err != nil || len(vs) != 1 || vs[0].Make != "Toyota" {
+		t.Errorf("Tom's vehicles = %+v, %v", vs, err)
+	}
+	if _, err := store.GetCustomer(ctx, uuid.New()); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("unknown customer: err = %v", err)
+	}
+}
+
+// The day schedule on the real database: the dealership's local day, start
+// order, status filter, and nothing from the next day.
+func TestDayScheduleOnPostgres(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	s := svc()
+	late, _, err := s.Book(ctx, tomCmdPG(seed.OilChange, mon(11, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	early, _, err := s.Book(ctx, cmd(seed.OilChange, mon(9, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Book(ctx, cmd(seed.OilChange, mon(9, 0).AddDate(0, 0, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Cancel(ctx, late.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	day, err := s.DaySchedule(ctx, seed.Dealership, mon(0, 0), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(day.Appointments) != 2 || day.Appointments[0].ID != early.ID || day.Appointments[1].ID != late.ID ||
+		day.Appointments[1].Status != domain.StatusCancelled || day.Appointments[0].ServiceTypeName != "Oil change" {
+		t.Errorf("Monday = %+v", day.Appointments)
+	}
+	confirmed, err := s.DaySchedule(ctx, seed.Dealership, mon(0, 0), domain.StatusConfirmed)
+	if err != nil || len(confirmed.Appointments) != 1 || confirmed.Appointments[0].ID != early.ID {
+		t.Errorf("confirmed only = %+v, %v", confirmed.Appointments, err)
+	}
+	mine, err := s.CustomerAppointments(ctx, seed.CustomerJane)
+	if err != nil || len(mine) != 2 || mine[0].ID != early.ID {
+		t.Errorf("Jane's appointments = %+v, %v", mine, err)
+	}
+}
+
+func tomCmdPG(st uuid.UUID, start time.Time) booking.BookCommand {
+	c := cmd(st, start)
+	c.CustomerID, c.VehicleID = seed.CustomerTom, seed.VehicleTom
+	return c
+}

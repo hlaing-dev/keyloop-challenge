@@ -82,6 +82,9 @@ type ClockTime int
 // NewClockTime builds a ClockTime from hours and minutes.
 func NewClockTime(h, m int) ClockTime { return ClockTime(h*60 + m) }
 
+// String formats the time as HH:MM.
+func (c ClockTime) String() string { return fmt.Sprintf("%02d:%02d", int(c)/60, int(c)%60) }
+
 // Dealership is a site with its own time zone and opening hours.
 type Dealership struct {
 	ID       uuid.UUID
@@ -89,6 +92,16 @@ type Dealership struct {
 	Location *time.Location
 	Opens    ClockTime
 	Closes   ClockTime
+}
+
+// LocalDay is the whole calendar day in the dealership's time zone, from
+// local midnight to the next local midnight: 23 or 25 hours on the days the
+// clocks change.
+func (d Dealership) LocalDay(year int, month time.Month, day int) Interval {
+	return Interval{
+		Start: time.Date(year, month, day, 0, 0, 0, 0, d.Location),
+		End:   time.Date(year, month, day+1, 0, 0, 0, 0, d.Location),
+	}
 }
 
 // DayWindow returns the opening hours on the given local calendar date as an
@@ -114,6 +127,13 @@ type ServiceType struct {
 	Name          string
 	Duration      time.Duration
 	RequiredSkill string
+}
+
+// Customer owns vehicles and books appointments. Customer details are managed
+// by another system (A7); the scheduler only needs to know the customer exists.
+type Customer struct {
+	ID   uuid.UUID
+	Name string
 }
 
 // Vehicle belongs to exactly one customer.

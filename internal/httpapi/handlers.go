@@ -47,7 +47,7 @@ func (s *Server) book(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.appointmentID(w, r)
+	id, ok := s.pathID(w, r)
 	if !ok {
 		return
 	}
@@ -60,7 +60,7 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.appointmentID(w, r)
+	id, ok := s.pathID(w, r)
 	if !ok {
 		return
 	}
@@ -86,6 +86,66 @@ func (s *Server) availability(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, newAvailabilityResponse(q, res))
 }
 
+func (s *Server) dealerships(w http.ResponseWriter, r *http.Request) {
+	ds, err := s.svc.Dealerships(r.Context())
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, newDealershipsResponse(ds))
+}
+
+func (s *Server) serviceTypes(w http.ResponseWriter, r *http.Request) {
+	sts, err := s.svc.ServiceTypes(r.Context())
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, newServiceTypesResponse(sts))
+}
+
+func (s *Server) customerVehicles(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	vs, err := s.svc.CustomerVehicles(r.Context(), id)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, newVehiclesResponse(id, vs))
+}
+
+func (s *Server) customerAppointments(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.pathID(w, r)
+	if !ok {
+		return
+	}
+	as, err := s.svc.CustomerAppointments(r.Context(), id)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, customerAppointmentsResponse{CustomerID: id, Appointments: newAppointmentList(as)})
+}
+
+func (s *Server) daySchedule(w http.ResponseWriter, r *http.Request) {
+	q, errs := parseDayScheduleQuery(r.PathValue("id"), r.URL.Query())
+	if len(errs) > 0 {
+		s.writeValidation(w, r, errs)
+		return
+	}
+	day, err := s.svc.DaySchedule(r.Context(), q.DealershipID, q.Date, q.Status)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, dayScheduleResponse{
+		DealershipID: q.DealershipID, TimeZone: day.TimeZone, Date: q.DateText, Appointments: newAppointmentList(day.Appointments),
+	})
+}
+
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -100,8 +160,8 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
 }
 
-// appointmentID parses the {id} path value, writing a 400 if it is not a UUID.
-func (s *Server) appointmentID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+// pathID parses the {id} path value, writing a 400 if it is not a UUID.
+func (s *Server) pathID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		s.writeValidation(w, r, fieldErrors{{Parameter: "id", Detail: "must be a UUID"}})

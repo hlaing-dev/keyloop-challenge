@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -210,26 +211,98 @@ func isQueryCanceled(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == sqlStateQueryCanceled
 }
 
-// GetDealership implements booking.Store.
-func (s *Store) GetDealership(ctx context.Context, id uuid.UUID) (domain.Dealership, error) {
+const selectDealership = `
+	SELECT id, name, timezone,
+	       (EXTRACT(HOUR FROM opens_at) * 60 + EXTRACT(MINUTE FROM opens_at))::int,
+	       (EXTRACT(HOUR FROM closes_at) * 60 + EXTRACT(MINUTE FROM closes_at))::int
+	FROM dealership`
+
+func scanDealership(row pgx.Row) (domain.Dealership, error) {
 	var (
 		d             domain.Dealership
 		tz            string
 		opens, closes int
 	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, timezone,
-		       (EXTRACT(HOUR FROM opens_at) * 60 + EXTRACT(MINUTE FROM opens_at))::int,
-		       (EXTRACT(HOUR FROM closes_at) * 60 + EXTRACT(MINUTE FROM closes_at))::int
-		FROM dealership WHERE id = $1`, id).Scan(&d.ID, &d.Name, &tz, &opens, &closes)
+	if err := row.Scan(&d.ID, &d.Name, &tz, &opens, &closes); err != nil {
+		return d, err
+	}
+	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return d, mapReadError(err)
+		return d, fmt.Errorf("dealership %s has invalid timezone %q: %w", d.ID, tz, err)
 	}
-	if d.Location, err = time.LoadLocation(tz); err != nil {
-		return d, fmt.Errorf("dealership %s has invalid timezone %q: %w", id, tz, err)
-	}
-	d.Opens, d.Closes = domain.ClockTime(opens), domain.ClockTime(closes)
+	d.Location, d.Opens, d.Closes = loc, domain.ClockTime(opens), domain.ClockTime(closes)
 	return d, nil
+}
+
+// GetDealership implements booking.Store.
+func (s *Store) GetDealership(ctx context.Context, id uuid.UUID) (domain.Dealership, error) {
+	d, err := scanDealership(s.pool.QueryRow(ctx, selectDealership+` WHERE id = $1`, id))
+	return d, mapReadError(err)
+}
+
+// ListDealerships implements booking.Store.
+func (s *Store) ListDealerships(ctx context.Context) ([]domain.Dealership, error) {
+	rows, err := s.pool.Query(ctx, selectDealership+` ORDER BY name, id`)
+	if err != nil {
+		return nil, mapReadError(err)
+	}
+	defer rows.Close()
+	out := []domain.Dealership{}
+	for rows.Next() {
+		d, err := scanDealership(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, mapReadError(rows.Err())
+}
+
+// ListServiceTypes implements booking.Store.
+func (s *Store) ListServiceTypes(ctx context.Context) ([]domain.ServiceType, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, name, duration_minutes, required_skill FROM service_type ORDER BY name, id`)
+	if err != nil {
+		return nil, mapReadError(err)
+	}
+	defer rows.Close()
+	out := []domain.ServiceType{}
+	for rows.Next() {
+		var (
+			st      domain.ServiceType
+			minutes int
+		)
+		if err := rows.Scan(&st.ID, &st.Name, &minutes, &st.RequiredSkill); err != nil {
+			return nil, err
+		}
+		st.Duration = time.Duration(minutes) * time.Minute
+		out = append(out, st)
+	}
+	return out, mapReadError(rows.Err())
+}
+
+// GetCustomer implements booking.Store.
+func (s *Store) GetCustomer(ctx context.Context, id uuid.UUID) (domain.Customer, error) {
+	var c domain.Customer
+	err := s.pool.QueryRow(ctx, `SELECT id, name FROM customer WHERE id = $1`, id).Scan(&c.ID, &c.Name)
+	return c, mapReadError(err)
+}
+
+// ListVehicles implements booking.Store.
+func (s *Store) ListVehicles(ctx context.Context, customerID uuid.UUID) ([]domain.Vehicle, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, customer_id, vin, make, model FROM vehicle WHERE customer_id = $1 ORDER BY make, model, id`, customerID)
+	if err != nil {
+		return nil, mapReadError(err)
+	}
+	defer rows.Close()
+	out := []domain.Vehicle{}
+	for rows.Next() {
+		var v domain.Vehicle
+		if err := rows.Scan(&v.ID, &v.CustomerID, &v.VIN, &v.Make, &v.Model); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, mapReadError(rows.Err())
 }
 
 // GetServiceType implements booking.Store.
@@ -492,6 +565,47 @@ func (s *Store) GetAppointment(ctx context.Context, id uuid.UUID) (domain.Appoin
 func (s *Store) GetAppointmentByIdempotencyKey(ctx context.Context, customerID uuid.UUID, key string) (domain.Appointment, error) {
 	return scanAppointment(s.pool.QueryRow(ctx, fmt.Sprintf(selectAppointment, "appointment")+
 		` WHERE a.customer_id = $1 AND a.idempotency_key = $2`, customerID, key))
+}
+
+// ListAppointments implements booking.Store. The WHERE clause is built only
+// from the fixed fragments below with numbered parameters; no value is ever
+// written into the SQL text.
+func (s *Store) ListAppointments(ctx context.Context, f booking.AppointmentFilter) ([]domain.Appointment, error) {
+	var (
+		where []string
+		args  []any
+	)
+	param := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	if f.DealershipID != uuid.Nil {
+		where = append(where, "a.dealership_id = "+param(f.DealershipID))
+	}
+	if f.CustomerID != uuid.Nil {
+		where = append(where, "a.customer_id = "+param(f.CustomerID))
+	}
+	if f.Status != "" {
+		where = append(where, "a.status = "+param(f.Status))
+	}
+	if !f.Overlapping.Start.IsZero() {
+		where = append(where, "a.slot && tstzrange("+param(f.Overlapping.Start)+", "+param(f.Overlapping.End)+", '[)')")
+	}
+	query := fmt.Sprintf(selectAppointment, "appointment")
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	rows, err := s.pool.Query(ctx, query+" ORDER BY lower(a.slot), t.name, a.id", args...)
+	if err != nil {
+		return nil, mapReadError(err)
+	}
+	defer rows.Close()
+	out := []domain.Appointment{}
+	for rows.Next() {
+		a, err := scanAppointment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, mapReadError(rows.Err())
 }
 
 // CancelAppointment implements booking.Store. The status guard in the UPDATE

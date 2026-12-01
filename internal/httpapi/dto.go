@@ -187,3 +187,107 @@ func newAvailabilityResponse(q availabilityQuery, res booking.AvailabilityResult
 		Date: q.DateText, Slots: out,
 	}
 }
+
+// Lists are wrapped in an object (not a bare array) so fields can be added
+// later without breaking clients.
+
+type dealershipSummary struct {
+	ID       uuid.UUID `json:"id"`
+	Name     string    `json:"name"`
+	TimeZone string    `json:"time_zone"`
+	OpensAt  string    `json:"opens_at"`
+	ClosesAt string    `json:"closes_at"`
+}
+
+type dealershipsResponse struct {
+	Dealerships []dealershipSummary `json:"dealerships"`
+}
+
+func newDealershipsResponse(ds []domain.Dealership) dealershipsResponse {
+	out := make([]dealershipSummary, len(ds))
+	for i, d := range ds {
+		out[i] = dealershipSummary{ID: d.ID, Name: d.Name, TimeZone: d.Location.String(), OpensAt: d.Opens.String(), ClosesAt: d.Closes.String()}
+	}
+	return dealershipsResponse{Dealerships: out}
+}
+
+type serviceTypeSummary struct {
+	ID              uuid.UUID `json:"id"`
+	Name            string    `json:"name"`
+	DurationMinutes int       `json:"duration_minutes"`
+	RequiredSkill   string    `json:"required_skill"`
+}
+
+type serviceTypesResponse struct {
+	ServiceTypes []serviceTypeSummary `json:"service_types"`
+}
+
+func newServiceTypesResponse(sts []domain.ServiceType) serviceTypesResponse {
+	out := make([]serviceTypeSummary, len(sts))
+	for i, st := range sts {
+		out[i] = serviceTypeSummary{ID: st.ID, Name: st.Name, DurationMinutes: int(st.Duration / time.Minute), RequiredSkill: st.RequiredSkill}
+	}
+	return serviceTypesResponse{ServiceTypes: out}
+}
+
+type vehicleSummary struct {
+	ID    uuid.UUID `json:"id"`
+	VIN   string    `json:"vin"`
+	Make  string    `json:"make"`
+	Model string    `json:"model"`
+}
+
+type vehiclesResponse struct {
+	CustomerID uuid.UUID        `json:"customer_id"`
+	Vehicles   []vehicleSummary `json:"vehicles"`
+}
+
+func newVehiclesResponse(customerID uuid.UUID, vs []domain.Vehicle) vehiclesResponse {
+	out := make([]vehicleSummary, len(vs))
+	for i, v := range vs {
+		out[i] = vehicleSummary{ID: v.ID, VIN: v.VIN, Make: v.Make, Model: v.Model}
+	}
+	return vehiclesResponse{CustomerID: customerID, Vehicles: out}
+}
+
+func newAppointmentList(as []domain.Appointment) []appointmentResponse {
+	out := make([]appointmentResponse, len(as))
+	for i, a := range as {
+		out[i] = newAppointmentResponse(a)
+	}
+	return out
+}
+
+type customerAppointmentsResponse struct {
+	CustomerID   uuid.UUID             `json:"customer_id"`
+	Appointments []appointmentResponse `json:"appointments"`
+}
+
+// dayScheduleQuery is the input of GET /v1/dealerships/{id}/appointments.
+type dayScheduleQuery struct {
+	DealershipID uuid.UUID
+	Date         time.Time
+	DateText     string
+	Status       string
+}
+
+func parseDayScheduleQuery(dealershipID string, q url.Values) (dayScheduleQuery, fieldErrors) {
+	var errs fieldErrors
+	out := dayScheduleQuery{DealershipID: errs.paramUUID("id", dealershipID), DateText: q.Get("date"), Status: q.Get("status")}
+	date, err := time.Parse(time.DateOnly, out.DateText)
+	if err != nil {
+		errs.param("date", "must be YYYY-MM-DD")
+	}
+	out.Date = date
+	if out.Status != "" && out.Status != domain.StatusConfirmed && out.Status != domain.StatusCancelled {
+		errs.param("status", "must be confirmed or cancelled")
+	}
+	return out, errs
+}
+
+type dayScheduleResponse struct {
+	DealershipID uuid.UUID             `json:"dealership_id"`
+	TimeZone     string                `json:"time_zone"`
+	Date         string                `json:"date"`
+	Appointments []appointmentResponse `json:"appointments"`
+}

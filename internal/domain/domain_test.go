@@ -222,3 +222,24 @@ func TestAvailableStarts_SpringForward(t *testing.T) {
 		t.Errorf("got %d starts from %v to %v", len(got), got[0].UTC(), got[len(got)-1].UTC())
 	}
 }
+
+func TestLocalDayFollowsTheDealershipsClock(t *testing.T) {
+	d := Dealership{Location: london(t)}
+	for _, tt := range []struct {
+		month time.Month
+		day   int
+		hours float64
+	}{
+		{time.March, 29, 23},   // clocks go forward
+		{time.October, 25, 25}, // clocks go back
+		{time.December, 7, 24},
+	} {
+		w := d.LocalDay(2026, tt.month, tt.day)
+		if got := w.End.Sub(w.Start).Hours(); got != tt.hours {
+			t.Errorf("%s %d: %v hours, want %v", tt.month, tt.day, got, tt.hours)
+		}
+		if w.Start.In(d.Location).Hour() != 0 || w.End.In(d.Location).Hour() != 0 {
+			t.Errorf("%s %d: %v to %v, want local midnight to midnight", tt.month, tt.day, w.Start, w.End)
+		}
+	}
+}

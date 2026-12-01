@@ -25,6 +25,14 @@ type Store interface {
 	// Reserve books one appointment atomically; see ReserveRequest.
 	Reserve(ctx context.Context, r ReserveRequest) (domain.Appointment, error)
 	GetAppointment(ctx context.Context, id uuid.UUID) (domain.Appointment, error)
+	// ListAppointments returns the appointments matching f, ordered by start
+	// time, then technician name.
+	ListAppointments(ctx context.Context, f AppointmentFilter) ([]domain.Appointment, error)
+	// Reference data, ordered by name (vehicles by make and model).
+	ListDealerships(ctx context.Context) ([]domain.Dealership, error)
+	ListServiceTypes(ctx context.Context) ([]domain.ServiceType, error)
+	GetCustomer(ctx context.Context, id uuid.UUID) (domain.Customer, error)
+	ListVehicles(ctx context.Context, customerID uuid.UUID) ([]domain.Vehicle, error)
 	// GetAppointmentByIdempotencyKey finds the appointment a customer created
 	// with key. Keys are scoped per customer.
 	GetAppointmentByIdempotencyKey(ctx context.Context, customerID uuid.UUID, key string) (domain.Appointment, error)
@@ -55,6 +63,14 @@ type ReserveRequest struct {
 	CustomerID     uuid.UUID
 	IdempotencyKey string // empty when the client sent none
 	Pick           func(domain.Capacity) (domain.Appointment, error)
+}
+
+// AppointmentFilter selects appointments. Zero fields do not filter.
+type AppointmentFilter struct {
+	DealershipID uuid.UUID
+	CustomerID   uuid.UUID
+	Overlapping  domain.Interval // appointments whose slot overlaps this window
+	Status       string          // domain.StatusConfirmed or domain.StatusCancelled
 }
 
 // Metrics is the narrow observability port the service reports into.

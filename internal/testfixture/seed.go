@@ -55,6 +55,8 @@ func Memory() *memory.Store {
 	s.AddServiceType(domain.ServiceType{ID: AnnualService, Name: "Annual service", Duration: 120 * time.Minute, RequiredSkill: "general"})
 	s.AddServiceType(domain.ServiceType{ID: EVBatteryCheck, Name: "EV battery health check", Duration: 90 * time.Minute, RequiredSkill: "ev"})
 	s.AddServiceType(domain.ServiceType{ID: TyreChange, Name: "Tyre replacement", Duration: 45 * time.Minute, RequiredSkill: "tyres"})
+	s.AddCustomer(domain.Customer{ID: CustomerJane, Name: "Jane Doe"})
+	s.AddCustomer(domain.Customer{ID: CustomerTom, Name: "Tom Lee"})
 	s.AddVehicle(domain.Vehicle{ID: VehicleJane, CustomerID: CustomerJane, VIN: "WVWZZZ1JZXW000001", Make: "Volkswagen", Model: "Golf"})
 	s.AddVehicle(domain.Vehicle{ID: VehicleTom, CustomerID: CustomerTom, VIN: "JTDBR32E720000002", Make: "Toyota", Model: "Corolla"})
 	return s

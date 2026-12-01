@@ -401,3 +401,62 @@ func TestBookAndGetReturnTheSameRepresentation(t *testing.T) {
 		t.Errorf("created_at = %q, want whole seconds", c)
 	}
 }
+
+// A client can discover everything it needs to book, then see the result on
+// the dealership's day and in the customer's list.
+func TestDiscoveryAndListEndpoints(t *testing.T) {
+	ts := newServer(t)
+
+	resp, body := do(t, "GET", ts.URL+"/v1/dealerships", "", nil)
+	ds, _ := body["dealerships"].([]any)
+	if resp.StatusCode != 200 || len(ds) != 1 {
+		t.Fatalf("dealerships: %d %v", resp.StatusCode, body)
+	}
+	d := ds[0].(map[string]any)
+	if d["id"] != seed.Dealership.String() || d["time_zone"] != "Europe/London" || d["opens_at"] != "08:00" || d["closes_at"] != "18:00" {
+		t.Errorf("dealership = %v", d)
+	}
+
+	_, body = do(t, "GET", ts.URL+"/v1/service-types", "", nil)
+	sts, _ := body["service_types"].([]any)
+	if len(sts) != 4 || sts[0].(map[string]any)["name"] != "Annual service" || sts[0].(map[string]any)["required_skill"] != "general" {
+		t.Errorf("service types = %v", body)
+	}
+
+	_, body = do(t, "GET", ts.URL+"/v1/customers/"+seed.CustomerJane.String()+"/vehicles", "", nil)
+	vs, _ := body["vehicles"].([]any)
+	if len(vs) != 1 || vs[0].(map[string]any)["id"] != seed.VehicleJane.String() || vs[0].(map[string]any)["make"] != "Volkswagen" {
+		t.Errorf("vehicles = %v", body)
+	}
+
+	_, booked := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"), nil)
+	resp, body = do(t, "GET", ts.URL+"/v1/dealerships/"+seed.Dealership.String()+"/appointments?date=2026-12-07", "", nil)
+	list, _ := body["appointments"].([]any)
+	if resp.StatusCode != 200 || body["time_zone"] != "Europe/London" || len(list) != 1 || list[0].(map[string]any)["id"] != booked["id"] {
+		t.Errorf("day schedule: %d %v", resp.StatusCode, body)
+	}
+	_, body = do(t, "GET", ts.URL+"/v1/dealerships/"+seed.Dealership.String()+"/appointments?date=2026-12-08", "", nil)
+	if list, _ := body["appointments"].([]any); list == nil || len(list) != 0 {
+		t.Errorf("empty day must be [], got %v", body["appointments"])
+	}
+	_, body = do(t, "GET", ts.URL+"/v1/customers/"+seed.CustomerJane.String()+"/appointments", "", nil)
+	if list, _ := body["appointments"].([]any); len(list) != 1 {
+		t.Errorf("customer appointments = %v", body)
+	}
+}
+
+func TestListEndpointErrors(t *testing.T) {
+	ts := newServer(t)
+	resp, body := do(t, "GET", ts.URL+"/v1/customers/"+uuid.NewString()+"/vehicles", "", nil)
+	if resp.StatusCode != 404 || !strings.HasPrefix(body["detail"].(string), "Customer ") {
+		t.Errorf("unknown customer: %d %v", resp.StatusCode, body)
+	}
+	resp, body = do(t, "GET", ts.URL+"/v1/dealerships/"+seed.Dealership.String()+"/appointments?date=7-12-2026&status=pending", "", nil)
+	if resp.StatusCode != 400 || !slices.Equal(problemFields(body), []string{"param:date", "param:status"}) {
+		t.Errorf("bad query: %d %v", resp.StatusCode, body)
+	}
+	resp, _ = do(t, "GET", ts.URL+"/v1/dealerships/"+uuid.NewString()+"/appointments?date=2026-12-07", "", nil)
+	if resp.StatusCode != 404 {
+		t.Errorf("unknown dealership: %d", resp.StatusCode)
+	}
+}

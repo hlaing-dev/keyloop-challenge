@@ -485,3 +485,89 @@ func TestNoCapacityNamesTheSlotAndCreatedAtIsWholeSeconds(t *testing.T) {
 		t.Errorf("err = %v, want a NoCapacityError for 10:15", err)
 	}
 }
+
+func TestReferenceDataIsSortedByName(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	sts, err := svc.ServiceTypes(context.Background())
+	if err != nil || len(sts) != 4 || sts[0].Name != "Annual service" || sts[3].Name != "Tyre replacement" {
+		t.Errorf("service types = %v, %v", sts, err)
+	}
+	ds, err := svc.Dealerships(context.Background())
+	if err != nil || len(ds) != 1 || ds[0].ID != seed.Dealership {
+		t.Errorf("dealerships = %v, %v", ds, err)
+	}
+}
+
+func TestCustomerVehicles(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	vs, err := svc.CustomerVehicles(context.Background(), seed.CustomerTom)
+	if err != nil || len(vs) != 1 || vs[0].ID != seed.VehicleTom {
+		t.Errorf("Tom's vehicles = %v, %v", vs, err)
+	}
+	unknown := uuid.New()
+	_, err = svc.CustomerVehicles(context.Background(), unknown)
+	var nf *domain.NotFoundError
+	if !errors.As(err, &nf) || nf.Entity != "customer" {
+		t.Errorf("unknown customer: err = %v, want a NotFoundError for the customer", err)
+	}
+}
+
+// The day schedule is the dealership's own calendar day, in start order, and
+// can be filtered by status.
+func TestDaySchedule(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	late := mustBook(t, svc, tomCmd(seed.OilChange, mon(11, 0)))
+	early := mustBook(t, svc, cmd(seed.OilChange, mon(9, 0)))
+	mustBook(t, svc, cmd(seed.OilChange, mon(9, 0).AddDate(0, 0, 1))) // Tuesday: another day
+	if _, err := svc.Cancel(context.Background(), late.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	day, err := svc.DaySchedule(context.Background(), seed.Dealership, mon(0, 0), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if day.TimeZone != "Europe/London" || len(day.Appointments) != 2 || day.Appointments[0].ID != early.ID || day.Appointments[1].ID != late.ID {
+		t.Errorf("Monday = %+v", day)
+	}
+	confirmed, _ := svc.DaySchedule(context.Background(), seed.Dealership, mon(0, 0), domain.StatusConfirmed)
+	if len(confirmed.Appointments) != 1 || confirmed.Appointments[0].ID != early.ID {
+		t.Errorf("confirmed only = %+v", confirmed.Appointments)
+	}
+	if _, err := svc.DaySchedule(context.Background(), uuid.New(), mon(0, 0), ""); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("unknown dealership: err = %v", err)
+	}
+
+	mine, err := svc.CustomerAppointments(context.Background(), seed.CustomerJane)
+	if err != nil || len(mine) != 2 || mine[0].ID != early.ID {
+		t.Errorf("Jane's appointments = %v, %v", mine, err)
+	}
+}
+
+// In Los Angeles, a 17:00 Monday booking is 01:00 Tuesday in UTC. The day
+// schedule must follow the dealership's day, not the UTC day.
+func TestDayScheduleUsesTheDealershipsLocalDay(t *testing.T) {
+	store := seed.Memory()
+	la, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dealer := uuid.New()
+	store.AddDealership(domain.Dealership{ID: dealer, Name: "LA", Location: la, Opens: domain.NewClockTime(8, 0), Closes: domain.NewClockTime(18, 0)})
+	store.AddTechnician(dealer, domain.Technician{Resource: domain.Resource{ID: uuid.New(), Name: "Dan"}, Skills: []string{"general"}})
+	store.AddBay(dealer, domain.Resource{ID: uuid.New(), Name: "Bay A"})
+	svc, _ := newService(t, store)
+
+	c := cmd(seed.OilChange, time.Date(2026, 12, 7, 17, 0, 0, 0, la)) // Monday 17:00 local = Tuesday 01:00 UTC
+	c.DealershipID = dealer
+	a := mustBook(t, svc, c)
+
+	monday, err := svc.DaySchedule(context.Background(), dealer, time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC), "")
+	if err != nil || len(monday.Appointments) != 1 || monday.Appointments[0].ID != a.ID {
+		t.Errorf("Monday = %+v, %v; want the 17:00 booking", monday.Appointments, err)
+	}
+	tuesday, _ := svc.DaySchedule(context.Background(), dealer, time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC), "")
+	if len(tuesday.Appointments) != 0 {
+		t.Errorf("Tuesday = %+v, want empty (the booking is on Monday local time)", tuesday.Appointments)
+	}
+}
