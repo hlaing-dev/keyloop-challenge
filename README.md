@@ -91,7 +91,7 @@ Details, alternatives, and the two concurrency bugs found on the way (a deadlock
 ```
 cmd/api/                  wiring, config, graceful shutdown
 internal/domain/          pure rules: intervals, opening hours, allocation (no IO)
-internal/booking/         use cases + Store port, allocation, idempotency
+internal/booking/         ports.go (Store, Metrics: what the use cases need), service.go (Book, Cancel, Get, Availability)
 internal/store/postgres/  pgx adapter, migrations runner, demo seeding, integration tests
 internal/store/memory/    in-memory adapter for fast tests
 internal/httpapi/         server.go (routes), dto.go (wire types + validation), handlers.go,
