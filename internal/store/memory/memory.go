@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
 )
 
@@ -110,13 +111,17 @@ func (s *Store) LoadCapacity(_ context.Context, dealershipID uuid.UUID, window d
 	return s.capacity(dealershipID, window), nil
 }
 
-// Reserve implements booking.Store: read, pick and insert under one lock.
-func (s *Store) Reserve(_ context.Context, dealershipID uuid.UUID, slot domain.Interval,
-	pick func(domain.Capacity) (domain.Appointment, error),
-) (domain.Appointment, error) {
+// Reserve implements booking.Store: idempotency check, read, pick and insert
+// under one lock.
+func (s *Store) Reserve(_ context.Context, r booking.ReserveRequest) (domain.Appointment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, err := pick(s.capacity(dealershipID, slot))
+	if r.IdempotencyKey != "" {
+		if _, ok := s.byIdempotencyKey(r.CustomerID, r.IdempotencyKey); ok {
+			return domain.Appointment{}, domain.ErrDuplicateIdempotency
+		}
+	}
+	a, err := r.Pick(s.capacity(r.DealershipID, r.Slot))
 	if err != nil {
 		return domain.Appointment{}, err
 	}
@@ -153,8 +158,8 @@ func (s *Store) capacity(dealershipID uuid.UUID, window domain.Interval) domain.
 // insert applies the same rules as the PostgreSQL constraints. The caller
 // holds the lock.
 func (s *Store) insert(a domain.Appointment) error {
-	for _, e := range s.appts {
-		if a.IdempotencyKey != "" && e.IdempotencyKey == a.IdempotencyKey {
+	if a.IdempotencyKey != "" {
+		if _, ok := s.byIdempotencyKey(a.CustomerID, a.IdempotencyKey); ok {
 			return domain.ErrDuplicateIdempotency
 		}
 	}
@@ -191,15 +196,24 @@ func (s *Store) GetAppointment(_ context.Context, id uuid.UUID) (domain.Appointm
 }
 
 // GetAppointmentByIdempotencyKey implements booking.Store.
-func (s *Store) GetAppointmentByIdempotencyKey(_ context.Context, key string) (domain.Appointment, error) {
+func (s *Store) GetAppointmentByIdempotencyKey(_ context.Context, customerID uuid.UUID, key string) (domain.Appointment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, a := range s.appts {
-		if a.IdempotencyKey == key {
-			return a, nil
-		}
+	if a, ok := s.byIdempotencyKey(customerID, key); ok {
+		return a, nil
 	}
 	return domain.Appointment{}, domain.ErrNotFound
+}
+
+// byIdempotencyKey mirrors UNIQUE (customer_id, idempotency_key). The caller
+// holds the lock.
+func (s *Store) byIdempotencyKey(customerID uuid.UUID, key string) (domain.Appointment, bool) {
+	for _, a := range s.appts {
+		if a.CustomerID == customerID && a.IdempotencyKey == key {
+			return a, true
+		}
+	}
+	return domain.Appointment{}, false
 }
 
 // CancelAppointment implements booking.Store.

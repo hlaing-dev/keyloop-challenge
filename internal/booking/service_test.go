@@ -13,8 +13,8 @@ import (
 
 	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
-	"github.com/hlaing-dev/keyloop-challenge/internal/seed"
 	"github.com/hlaing-dev/keyloop-challenge/internal/store/memory"
+	seed "github.com/hlaing-dev/keyloop-challenge/internal/testfixture"
 )
 
 // Monday 7 Dec 2026. London is on GMT, so local time == UTC.
@@ -235,9 +235,7 @@ type conflictStore struct {
 	calls atomic.Int32
 }
 
-func (s *conflictStore) Reserve(context.Context, uuid.UUID, domain.Interval,
-	func(domain.Capacity) (domain.Appointment, error),
-) (domain.Appointment, error) {
+func (s *conflictStore) Reserve(context.Context, booking.ReserveRequest) (domain.Appointment, error) {
 	s.calls.Add(1)
 	return domain.Appointment{}, domain.ErrConflict
 }
@@ -385,9 +383,7 @@ type unavailableStore struct {
 	inserts atomic.Int32
 }
 
-func (s *unavailableStore) Reserve(context.Context, uuid.UUID, domain.Interval,
-	func(domain.Capacity) (domain.Appointment, error),
-) (domain.Appointment, error) {
+func (s *unavailableStore) Reserve(context.Context, booking.ReserveRequest) (domain.Appointment, error) {
 	s.inserts.Add(1)
 	return domain.Appointment{}, domain.ErrUnavailable
 }
@@ -406,5 +402,53 @@ func TestBook_LockTimeoutIsNotRetried(t *testing.T) {
 	}
 	if got := m.get("unavailable"); got != 1 {
 		t.Errorf("unavailable outcome = %d, want 1", got)
+	}
+}
+
+// Only Alice does tyres, so one tyre job fits at 10:00. Concurrent copies of
+// one request (same key) must all get that booking back, not "no capacity".
+func TestBook_ConcurrentRetriesWhenOnlyOnePairIsFree(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	c := cmd(seed.TyreChange, mon(10, 0))
+	c.IdempotencyKey = "tyres-once"
+	const n = 10
+	ids := make(chan uuid.UUID, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			a, _, err := svc.Book(context.Background(), c)
+			if err != nil {
+				t.Errorf("Book: %v", err)
+				return
+			}
+			ids <- a.ID
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(ids)
+	seen := map[uuid.UUID]bool{}
+	for id := range ids {
+		seen[id] = true
+	}
+	if len(seen) != 1 {
+		t.Errorf("got %d distinct appointments, want 1", len(seen))
+	}
+}
+
+func TestBook_IdempotencyKeysAreScopedPerCustomer(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	jane := cmd(seed.OilChange, mon(10, 0))
+	jane.IdempotencyKey = "1"
+	tom := tomCmd(seed.OilChange, mon(10, 0))
+	tom.IdempotencyKey = "1"
+	a := mustBook(t, svc, jane)
+	b, replayed, err := svc.Book(context.Background(), tom)
+	if err != nil || replayed || a.ID == b.ID {
+		t.Fatalf("tom: %+v replayed=%v err=%v, want his own booking", b, replayed, err)
 	}
 }

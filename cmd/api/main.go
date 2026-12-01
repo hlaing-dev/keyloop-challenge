@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -57,6 +58,13 @@ func run(log *slog.Logger) error {
 	defer cancel()
 	if err := postgres.Migrate(migrateCtx, pool); err != nil {
 		return err
+	}
+
+	if os.Getenv("SEED_DEMO_DATA") == "true" {
+		if err := postgres.SeedDemoData(migrateCtx, pool); err != nil {
+			return fmt.Errorf("seed demo data: %w", err)
+		}
+		log.Info("demo data loaded")
 	}
 
 	store := postgres.New(pool)

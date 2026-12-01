@@ -16,7 +16,7 @@ import (
 	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
 	"github.com/hlaing-dev/keyloop-challenge/internal/httpapi"
-	"github.com/hlaing-dev/keyloop-challenge/internal/seed"
+	seed "github.com/hlaing-dev/keyloop-challenge/internal/testfixture"
 )
 
 type okPinger struct{}
@@ -235,9 +235,7 @@ func TestRequestIDAndOps(t *testing.T) {
 // busyStore fails reservations as if the dealership lock timed out.
 type busyStore struct{ booking.Store }
 
-func (busyStore) Reserve(context.Context, uuid.UUID, domain.Interval,
-	func(domain.Capacity) (domain.Appointment, error),
-) (domain.Appointment, error) {
+func (busyStore) Reserve(context.Context, booking.ReserveRequest) (domain.Appointment, error) {
 	return domain.Appointment{}, domain.ErrUnavailable
 }
 
@@ -246,10 +244,54 @@ func TestBusyDealershipReturns503WithRetryAfter(t *testing.T) {
 
 	resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:00Z"), nil)
 
-	if resp.StatusCode != http.StatusServiceUnavailable || errCode(body) != "dealership_busy" {
-		t.Errorf("got %d %q, want 503 dealership_busy", resp.StatusCode, errCode(body))
+	if resp.StatusCode != http.StatusServiceUnavailable || errCode(body) != "temporarily_unavailable" {
+		t.Errorf("got %d %q, want 503 temporarily_unavailable", resp.StatusCode, errCode(body))
 	}
 	if resp.Header.Get("Retry-After") != "1" {
 		t.Errorf("Retry-After = %q, want 1", resp.Header.Get("Retry-After"))
+	}
+}
+
+// Unknown routes and wrong methods use the same JSON error envelope as every
+// other error, and 405 keeps the Allow header.
+func TestUnknownRouteAndWrongMethodAreJSON(t *testing.T) {
+	ts := newServer(t)
+
+	resp, body := do(t, "GET", ts.URL+"/v1/nope", "", nil)
+	if resp.StatusCode != http.StatusNotFound || errCode(body) != "not_found" || resp.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("unknown route: %d %v %q", resp.StatusCode, body, resp.Header.Get("Content-Type"))
+	}
+
+	resp, body = do(t, "DELETE", ts.URL+"/v1/appointments/"+uuid.NewString(), "", nil)
+	if resp.StatusCode != http.StatusMethodNotAllowed || errCode(body) != "method_not_allowed" {
+		t.Errorf("wrong method: %d %v", resp.StatusCode, body)
+	}
+	if allow := resp.Header.Get("Allow"); !strings.Contains(allow, "GET") {
+		t.Errorf("Allow = %q, want it to list GET", allow)
+	}
+}
+
+func TestStartTimeMustBeAWholeMinute(t *testing.T) {
+	ts := newServer(t)
+	resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody("2026-12-07T10:00:30Z"), nil)
+	fields, _ := body["error"].(map[string]any)["fields"].(map[string]any)
+	if resp.StatusCode != http.StatusBadRequest || fields["start_time"] == nil {
+		t.Errorf("got %d %v, want 400 with a start_time field error", resp.StatusCode, body)
+	}
+}
+
+// panicService proves the handlers depend on the BookingService interface,
+// not on the concrete service, and that a panic becomes a clean JSON 500.
+type panicService struct{ httpapi.BookingService }
+
+func (panicService) Get(context.Context, uuid.UUID) (domain.Appointment, error) { panic("boom") }
+
+func TestPanicInServiceReturnsJSON500(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ts := httptest.NewServer(httpapi.New(panicService{}, okPinger{}, log, httpapi.NewMetrics()))
+	t.Cleanup(ts.Close)
+	resp, body := do(t, "GET", ts.URL+"/v1/appointments/"+uuid.NewString(), "", nil)
+	if resp.StatusCode != http.StatusInternalServerError || errCode(body) != "internal" {
+		t.Errorf("got %d %v", resp.StatusCode, body)
 	}
 }

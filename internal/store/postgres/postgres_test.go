@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,8 +20,8 @@ import (
 
 	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
-	"github.com/hlaing-dev/keyloop-challenge/internal/seed"
 	"github.com/hlaing-dev/keyloop-challenge/internal/store/postgres"
+	seed "github.com/hlaing-dev/keyloop-challenge/internal/testfixture"
 )
 
 var (
@@ -28,28 +29,34 @@ var (
 	pool  *pgxpool.Pool
 )
 
+// TestMain prepares a fresh schema when TEST_DATABASE_URL is set. Without it,
+// every test here is skipped (visibly, via requireDB), so `go test ./...`
+// still works on a laptop without Docker.
 func TestMain(m *testing.M) {
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
-		// Run nothing, report success: unit tests cover logic without a DB.
-		println("TEST_DATABASE_URL not set: skipping PostgreSQL integration tests")
-		os.Exit(0)
+		os.Exit(m.Run())
 	}
 	ctx := context.Background()
-	var err error
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		panic(err)
+	}
+	// The schema is dropped below: refuse anything that is not a test database.
+	if !strings.HasSuffix(cfg.ConnConfig.Database, "_test") {
+		panic(fmt.Sprintf("TEST_DATABASE_URL must name a database ending in _test, got %q", cfg.ConnConfig.Database))
 	}
 	postgres.Configure(cfg) // same lock and statement timeouts as production
 	if pool, err = pgxpool.NewWithConfig(ctx, cfg); err != nil {
 		panic(err)
 	}
-	// Fresh schema for every run.
 	if _, err := pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
 		panic(err)
 	}
 	if err := postgres.Migrate(ctx, pool); err != nil {
+		panic(err)
+	}
+	if err := postgres.SeedDemoData(ctx, pool); err != nil {
 		panic(err)
 	}
 	store = postgres.New(pool)
@@ -61,8 +68,17 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// requireDB skips the test when no database is configured.
+func requireDB(t *testing.T) {
+	t.Helper()
+	if pool == nil {
+		t.Skip("TEST_DATABASE_URL not set: skipping PostgreSQL integration test")
+	}
+}
+
 func reset(t *testing.T) {
 	t.Helper()
+	requireDB(t)
 	if _, err := pool.Exec(context.Background(), `TRUNCATE appointment`); err != nil {
 		t.Fatal(err)
 	}
@@ -119,13 +135,18 @@ func appt(tech, bay uuid.UUID, start, end time.Time) domain.Appointment {
 }
 
 func TestMigrateIsIdempotent(t *testing.T) {
+	requireDB(t)
 	if err := postgres.Migrate(context.Background(), pool); err != nil {
 		t.Fatalf("second Migrate: %v", err)
 	}
 }
 
 func TestSeedMatchesInMemoryFixture(t *testing.T) {
+	requireDB(t)
 	ctx := context.Background()
+	if err := postgres.SeedDemoData(ctx, pool); err != nil {
+		t.Fatalf("seeding twice must be harmless: %v", err)
+	}
 	d, err := store.GetDealership(ctx, seed.Dealership)
 	if err != nil {
 		t.Fatal(err)
@@ -154,6 +175,7 @@ func TestSeedMatchesInMemoryFixture(t *testing.T) {
 }
 
 func TestExclusionConstraints(t *testing.T) {
+	requireDB(t)
 	ctx := context.Background()
 
 	t.Run("same technician overlapping is rejected", func(t *testing.T) {
@@ -324,23 +346,7 @@ func TestBurstUsesEveryFreeTechnicianAndBay(t *testing.T) {
 	reset(t)
 	ctx := context.Background()
 	const resources, n = 10, 25
-	large := uuid.MustParse("d2000000-0000-0000-0000-000000000001")
-	if _, err := pool.Exec(ctx, `INSERT INTO dealership (id, name, timezone, opens_at, closes_at)
-		VALUES ($1, 'Large test dealership', 'Europe/London', '08:00', '18:00') ON CONFLICT DO NOTHING`, large); err != nil {
-		t.Fatal(err)
-	}
-	for i := range resources {
-		if _, err := pool.Exec(ctx, `INSERT INTO technician (id, dealership_id, name, skills)
-			VALUES ($1, $2, $3, '{general}') ON CONFLICT DO NOTHING`,
-			uuid.NewSHA1(large, []byte(fmt.Sprint("tech", i))), large, fmt.Sprintf("Tech %02d", i)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := pool.Exec(ctx, `INSERT INTO service_bay (id, dealership_id, name)
-			VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
-			uuid.NewSHA1(large, []byte(fmt.Sprint("bay", i))), large, fmt.Sprintf("Bay %02d", i)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	large := largeDealership(t, resources)
 
 	s := svc()
 	var ok, full atomic.Int32
@@ -461,5 +467,239 @@ func TestStuckWriterTimesOutInsteadOfBlocking(t *testing.T) {
 	}
 	if elapsed < postgres.LockTimeout || elapsed > postgres.LockTimeout+2*time.Second {
 		t.Errorf("gave up after %v, want about %v", elapsed, postgres.LockTimeout)
+	}
+}
+
+// shortStatementStore returns a store whose statements time out after 100 ms
+// and whose lock waits never time out, so a blocked query hits 57014
+// (statement_timeout) rather than 55P03 (lock_timeout).
+func shortStatementStore(t *testing.T) *postgres.Store {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "100"
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "0"
+	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return postgres.New(p)
+}
+
+// A statement timeout on the booking path is "busy, retry", not a 500.
+func TestStatementTimeoutOnWriteIsUnavailable(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, seed.Dealership); err != nil {
+		t.Fatal(err)
+	}
+	err = shortStatementStore(t).InsertAppointment(ctx, appt(seed.TechAlice, seed.Bay1, mon(10, 0), mon(11, 0)))
+	if !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+// The same on a read: availability blocked behind a table lock times out as
+// ErrUnavailable.
+func TestStatementTimeoutOnReadIsUnavailable(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `LOCK TABLE technician IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = shortStatementStore(t).LoadCapacity(ctx, seed.Dealership, domain.Interval{Start: mon(8, 0), End: mon(18, 0)})
+	if !errors.Is(err, domain.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+// largeDealership creates (once) a second dealership with `size` general
+// technicians and `size` bays, all named so they sort after the demo staff.
+func largeDealership(t *testing.T, size int) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	large := uuid.MustParse("d2000000-0000-0000-0000-000000000001")
+	if _, err := pool.Exec(ctx, `INSERT INTO dealership (id, name, timezone, opens_at, closes_at)
+		VALUES ($1, 'Large test dealership', 'Europe/London', '08:00', '18:00') ON CONFLICT DO NOTHING`, large); err != nil {
+		t.Fatal(err)
+	}
+	for i := range size {
+		if _, err := pool.Exec(ctx, `INSERT INTO technician (id, dealership_id, name, skills)
+			VALUES ($1, $2, $3, '{general}') ON CONFLICT DO NOTHING`,
+			largeTech(i), large, fmt.Sprintf("Tech %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO service_bay (id, dealership_id, name)
+			VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+			uuid.NewSHA1(large, []byte(fmt.Sprint("bay", i))), large, fmt.Sprintf("Bay %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return large
+}
+
+func largeTech(i int) uuid.UUID {
+	return uuid.NewSHA1(uuid.MustParse("d2000000-0000-0000-0000-000000000001"), []byte(fmt.Sprint("tech", i)))
+}
+
+// The idempotency guarantee when capacity runs out: only Alice does tyres, so
+// exactly one tyre job fits at 10:00. Ten copies of the same request (same
+// key) must all get that one booking back, never "no capacity".
+func TestConcurrentIdempotentRequestsWhenOnlyOnePairIsFree(t *testing.T) {
+	reset(t)
+	s := svc()
+	c := cmd(seed.TyreChange, mon(10, 0))
+	c.IdempotencyKey = "tyres-once"
+	const n = 10
+	ids := make(chan uuid.UUID, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			a, _, err := s.Book(context.Background(), c)
+			if err != nil {
+				t.Errorf("Book: %v", err)
+				return
+			}
+			ids <- a.ID
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(ids)
+	seen := map[uuid.UUID]bool{}
+	for id := range ids {
+		seen[id] = true
+	}
+	if len(seen) != 1 {
+		t.Errorf("got %d distinct appointments, want 1", len(seen))
+	}
+}
+
+// Idempotency keys are per customer: Jane and Tom may both send key "1".
+func TestIdempotencyKeysAreScopedPerCustomer(t *testing.T) {
+	reset(t)
+	s := svc()
+	jane := cmd(seed.OilChange, mon(10, 0))
+	jane.IdempotencyKey = "1"
+	tom := jane
+	tom.CustomerID, tom.VehicleID = seed.CustomerTom, seed.VehicleTom
+	a, _, err := s.Book(context.Background(), jane)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, replayed, err := s.Book(context.Background(), tom)
+	if err != nil || replayed || a.ID == b.ID {
+		t.Fatalf("tom: %+v replayed=%v err=%v, want a new booking", b, replayed, err)
+	}
+}
+
+// A booking can only use a technician of its own dealership.
+func TestTechnicianMustBelongToTheDealership(t *testing.T) {
+	reset(t)
+	largeDealership(t, 1)
+	err := store.InsertAppointment(context.Background(), appt(largeTech(0), seed.Bay1, mon(10, 0), mon(11, 0)))
+	if err == nil {
+		t.Fatal("booking with another dealership's technician was accepted")
+	}
+}
+
+// A stuck dealership can hold at most its writer limit of pool connections:
+// further bookings there wait in memory and give up with ErrUnavailable,
+// while another dealership books normally at the same time.
+func TestWritersPerDealershipAreLimited(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	// The limited store gets its own pool, so its connections can be counted.
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postgres.Configure(cfg)
+	ownPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ownPool.Close()
+	limited := postgres.New(ownPool, postgres.WithMaxWritersPerDealership(1))
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`, seed.Dealership); err != nil {
+		t.Fatal(err)
+	}
+	s := booking.New(limited, booking.WithClock(func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }))
+
+	// First booking takes the only slot and waits on the database lock.
+	first := make(chan error, 1)
+	go func() { _, _, err := s.Book(ctx, cmd(seed.OilChange, mon(10, 0))); first <- err }()
+	time.Sleep(200 * time.Millisecond)
+
+	// Second booking at the same dealership waits in memory, then gives up.
+	second := make(chan error, 1)
+	go func() {
+		c := cmd(seed.OilChange, mon(12, 0))
+		c.CustomerID, c.VehicleID = seed.CustomerTom, seed.VehicleTom
+		_, _, err := s.Book(ctx, c)
+		second <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if got := ownPool.Stat().AcquiredConns(); got != 1 {
+		t.Errorf("stuck dealership holds %d pool connections, want 1 (the second booking must wait without one)", got)
+	}
+
+	// Meanwhile another dealership is not affected.
+	other := cmd(seed.OilChange, mon(10, 0))
+	other.DealershipID, other.VehicleID = largeDealership(t, 1), freshVehicle()
+	began := time.Now()
+	if _, _, err := s.Book(ctx, other); err != nil || time.Since(began) > time.Second {
+		t.Errorf("other dealership: err=%v after %v, want a quick booking", err, time.Since(began))
+	}
+
+	if err := <-second; !errors.Is(err, domain.ErrUnavailable) {
+		t.Errorf("second booking at the stuck dealership: err=%v, want ErrUnavailable", err)
+	}
+	if err := <-first; !errors.Is(err, domain.ErrUnavailable) {
+		t.Errorf("first booking behind the held lock: err=%v, want ErrUnavailable (lock timeout)", err)
+	}
+}
+
+// Start-up must survive another replica migrating for longer than the request
+// lock_timeout (2 s).
+func TestMigrateWaitsForAnotherReplicaBeyondLockTimeout(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	other, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Exec(ctx, `SELECT pg_advisory_lock($1)`, postgres.MigrationLockID); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(postgres.LockTimeout + 500*time.Millisecond)
+		_, _ = other.Exec(ctx, `SELECT pg_advisory_unlock($1)`, postgres.MigrationLockID)
+		other.Release()
+	}()
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate while another replica held the lock: %v", err)
 	}
 }

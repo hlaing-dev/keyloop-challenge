@@ -56,13 +56,13 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 
 ## Independent review against the brief
 
-- **Asked:** a separate AI session, prompted as Keyloop's strictest reviewer, to grade the repository against the brief's four evaluation criteria and list must-fix problems, without changing code.
+- **Asked:** a separate AI session, with no memory of how the code was written, to review the repository against every requirement and evaluation criterion in the brief and list must-fix problems, without changing code. The same idea as a second engineer reviewing a pull request with fresh eyes.
 - **Most important finding:** one vehicle could be booked into two overlapping appointments (for example in Bay 1 and Bay 2 at the same time). The technician and bay rules did not cover the car itself.
 - **Fix:** a third exclusion constraint, `no_vehicle_overlap` (migration 003), mapped to a non-retryable `409 vehicle_already_booked`, since picking another technician or bay cannot help. The in-memory store mirrors the rule.
 - **Verified:** new tests at service, HTTP and PostgreSQL level, including a concurrent same-vehicle race; the existing races now give each request its own car so they still exercise technicians and bays. Full suite against PostgreSQL, race tests repeated 10 times, and the demo script re-run on a fresh Docker stack.
 
 - **Second finding:** the design document claimed "DB pool with timeouts", but none were set, so a writer stalled while holding a dealership's advisory lock would block every booking there.
-- **Fix:** PostgreSQL `lock_timeout` (2 s) and `statement_timeout` (5 s) on every connection, an 8-second deadline per request, and `503 dealership_busy` with `Retry-After` (not retried by the service, to avoid piling up on the lock). The design document now states exactly this.
+- **Fix:** PostgreSQL `lock_timeout` (2 s) and `statement_timeout` (5 s) on every connection, an 8-second deadline per request, and `503 dealership_busy` (later renamed `temporarily_unavailable`) with `Retry-After` (not retried by the service, to avoid piling up on the lock). The design document now states exactly this.
 - **Verified:** a PostgreSQL test holds the dealership lock in another transaction and asserts the booking gives up after about 2 seconds with the right error; breaking the error mapping on purpose makes it fail.
 
 ## Questioning a trade-off: refused while capacity was free
@@ -78,6 +78,25 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Fix:** the store's new `Reserve` runs one transaction per booking: dealership advisory lock, read capacity, pick, insert, commit. Nothing else can book at that dealership in between, so the read is never stale. The retry loop is gone. A constraint conflict, which the lock now makes impossible for same-dealership bookings, is reported as `503` with `Retry-After`, never as `no_capacity`, since capacity may still be free.
 - **Cost accepted:** bookings at one dealership run one after another, each holding the lock for a few milliseconds. Different dealerships do not wait for each other, and availability reads stay lock-free.
 - **Verified:** the burst test now confirms exactly 10; full suite against PostgreSQL with `-race`; all concurrency tests repeated 10 times; demo script re-run on a fresh Docker stack. Mutation check: moving the capacity read back outside the lock makes the burst test fail again. Design document, sequence diagram, API contract and README updated to match.
+
+## Independent code review, then fixes
+
+- **Why:** reading `server.go` myself, I saw one file doing five jobs (routes, DTOs, validation, handlers, error mapping), and several known gaps that had been documented instead of fixed. The earlier review had graded against the brief, not judged the code as a senior Go reviewer would.
+- **First, my own pass:** split `httpapi` by job (`server.go`, `dto.go` with self-validating request types, `handlers.go`, `errors.go`, `middleware.go`, `metrics.go`, `logging.go`); handlers depend on a small `BookingService` interface; JSON 404/405 for unknown routes and methods; statement timeouts (`57014`) become `503` on reads and writes; start times must be whole minutes; panic recovery no longer writes a second response; encoding errors are logged; dead code removed.
+- **Then asked:** a fresh agent, given only the code (not this log, not my reasoning), to review it as a strict senior Go reviewer: correctness first, then design, idioms, tests, security and operations, and docs that contradict the code. Read-only.
+- **Most important finding:** an idempotency race. The key was checked only before the dealership lock, so if two copies of one request raced for the last free pair, the second was told `409 no_capacity` although its own booking had succeeded. Our test missed it because the demo dealership has two free pairs. **Fix:** check the key again inside the lock; a new test with only one free technician sends ten copies at once and expects one appointment. Removing the check makes it fail.
+- **Other findings fixed, each with a test that fails without the fix:**
+  - Migrations ran under the request timeouts (2 s lock, 5 s statement), so a replica waiting for another replica's migration would crash at start-up. They now run on a dedicated connection without those timeouts.
+  - One busy dealership could hold all 20 pooled connections while waiting for its lock, slowing every other dealership. Now at most 4 bookings per dealership hold a connection; the rest wait in memory for up to 2 s. A first version rejected the extras immediately, which made the burst test refuse customers again, so I changed it to wait.
+  - Idempotency keys were global; now unique per customer (migration 004).
+  - Demo data was a migration, so production would get a fake dealership. It now loads only with `SEED_DEMO_DATA=true`.
+  - A booking's technician and bay are now guaranteed to belong to its dealership (composite foreign keys).
+  - A client that disconnects is logged as 499, not counted as a 500.
+  - CI: actions pinned to commit SHAs, `govulncheck` and staticcheck to exact versions, base images to digests, plus a container build.
+  - Test-only code moved out of production packages; the PostgreSQL tests refuse a database whose name does not end in `_test`, and show as skipped without one; added a spring-forward DST test.
+- **My own comments were wrong:** two of my code comments claimed a cross-dealership deadlock on one vehicle could happen. It cannot: each transaction makes one insert under one lock, so there is no lock cycle. I corrected the comments and the design document.
+- **Where I disagreed:** it suggested dropping `appointment_vehicle_idx` as redundant. I kept it: the GiST index only covers confirmed rows, and the foreign key check needs all rows.
+- **Verified:** full suite against PostgreSQL with `-race`, concurrency tests repeated 10 times, staticcheck and govulncheck clean, demo script and the live race re-run on a fresh Docker stack. Coverage 89.2%.
 
 ## End-to-end verification
 

@@ -204,3 +204,21 @@ func equalTimes(a, b []time.Time) bool {
 	}
 	return true
 }
+
+// Spring forward: on 29 Mar 2026 London jumps from 01:00 GMT to 02:00 BST.
+// Opening hours that day are 08:00 to 18:00 BST, which is 07:00 to 17:00 UTC.
+func TestAvailableStarts_SpringForward(t *testing.T) {
+	loc := london(t)
+	d := Dealership{Location: loc, Opens: NewClockTime(8, 0), Closes: NewClockTime(18, 0)}
+	w := d.DayWindow(2026, time.March, 29)
+	if !w.Start.Equal(time.Date(2026, 3, 29, 7, 0, 0, 0, time.UTC)) || !w.End.Equal(time.Date(2026, 3, 29, 17, 0, 0, 0, time.UTC)) {
+		t.Fatalf("DayWindow = %v to %v, want 07:00 to 17:00 UTC", w.Start.UTC(), w.End.UTC())
+	}
+	st := ServiceType{Duration: time.Hour, RequiredSkill: "general"}
+	c := Capacity{Technicians: []Technician{tech("Ben", []string{"general"})}, Bays: []Resource{res("Bay 1")}}
+	got := AvailableStarts(d, 2026, time.March, 29, st, c, 30*time.Minute, time.Time{})
+	// 08:00 to 17:00 local on a 30-minute grid: 19 starts.
+	if len(got) != 19 || !got[0].Equal(w.Start) || !got[18].Equal(time.Date(2026, 3, 29, 16, 0, 0, 0, time.UTC)) {
+		t.Errorf("got %d starts from %v to %v", len(got), got[0].UTC(), got[len(got)-1].UTC())
+	}
+}

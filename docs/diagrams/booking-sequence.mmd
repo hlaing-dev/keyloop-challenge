@@ -4,17 +4,22 @@ sequenceDiagram
     participant B as Booking service
     participant DB as PostgreSQL
 
-    C->>H: POST /v1/appointments
-    H->>H: validate JSON, parse start_time (RFC 3339)
+    C->>H: POST /v1/appointments (+ Idempotency-Key)
+    H->>H: validate DTO (UUIDs, RFC 3339, whole minute)
     H->>B: Book(cmd)
+    B->>DB: key already used by this customer? replay it
     B->>DB: load dealership, service type, vehicle (owner check)
     B->>B: end = start + duration, check opening hours (dealer TZ)
+    B->>B: wait for a writer slot (max 4 per dealership, in memory)
     B->>DB: BEGIN, pg_advisory_xact_lock(dealership)
-    alt lock not free within 2 s (lock_timeout)
-        DB-->>B: 55P03, ROLLBACK
+    alt no slot or lock within 2 s
         B-->>H: ErrUnavailable (503 + Retry-After)
     end
-    Note over B,DB: inside the lock: no other booking for this<br/>dealership can commit, so the read is never stale
+    Note over B,DB: inside the lock: no other booking for this<br/>dealership can commit, so every read is current
+    B->>DB: key used meanwhile by a concurrent retry?
+    alt yes
+        B-->>H: replay the original appointment (201)
+    end
     B->>DB: read technicians + bays at dealership,<br/>with confirmed slots overlapping [start,end)
     B->>B: PickResources (first free qualified technician, first free bay)
     alt nothing free

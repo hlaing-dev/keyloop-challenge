@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/hlaing-dev/keyloop-challenge/internal/booking"
 	"github.com/hlaing-dev/keyloop-challenge/internal/domain"
 	"github.com/hlaing-dev/keyloop-challenge/migrations"
 )
@@ -24,7 +26,8 @@ const (
 	sqlStateUniqueViolation    = "23505"
 	sqlStateDeadlock           = "40P01"
 	sqlStateLockNotAvailable   = "55P03" // lock_timeout expired
-	idempotencyConstraint      = "appointment_idempotency_key_key"
+	sqlStateQueryCanceled      = "57014" // statement_timeout expired (or the query was cancelled)
+	idempotencyConstraint      = "appointment_customer_idempotency_key"
 	vehicleOverlapConstraint   = "no_vehicle_overlap"
 	migrationLockID            = 7_240_001 // arbitrary, app-wide advisory lock key
 )
@@ -43,30 +46,109 @@ func Configure(cfg *pgxpool.Config) {
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(StatementTimeout.Milliseconds(), 10)
 }
 
+// DefaultMaxWritersPerDealership is how many bookings for one dealership may
+// hold a pooled connection at once, per process. Bookings for a dealership
+// run one at a time anyway (advisory lock), so more would only take
+// connections that other dealerships and reads need. Further bookings wait in
+// memory, without a connection, for at most LockTimeout, then get
+// domain.ErrUnavailable (503). Keep it well below the pool size.
+const DefaultMaxWritersPerDealership = 4
+
 // Store implements booking.Store.
 type Store struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	writers *writerGate
+}
+
+// Option configures a Store.
+type Option func(*Store)
+
+// WithMaxWritersPerDealership overrides DefaultMaxWritersPerDealership.
+func WithMaxWritersPerDealership(n int) Option {
+	return func(s *Store) { s.writers.size = n }
 }
 
 // New wraps a pool.
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+func New(pool *pgxpool.Pool, opts ...Option) *Store {
+	s := &Store{pool: pool, writers: &writerGate{size: DefaultMaxWritersPerDealership, wait: LockTimeout}}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// writerGate is one counting semaphore per dealership. Semaphores are created
+// on first use and kept: one small channel per dealership.
+type writerGate struct {
+	size int
+	wait time.Duration
+	mu   sync.Mutex
+	sems map[uuid.UUID]chan struct{}
+}
+
+// enter waits up to g.wait for a slot; it reports false on timeout or when
+// ctx ends first.
+func (g *writerGate) enter(ctx context.Context, id uuid.UUID) bool {
+	g.mu.Lock()
+	if g.sems == nil {
+		g.sems = map[uuid.UUID]chan struct{}{}
+	}
+	sem, ok := g.sems[id]
+	if !ok {
+		sem = make(chan struct{}, g.size)
+		g.sems[id] = sem
+	}
+	g.mu.Unlock()
+
+	timer := time.NewTimer(g.wait)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (g *writerGate) leave(id uuid.UUID) {
+	g.mu.Lock()
+	sem := g.sems[id]
+	g.mu.Unlock()
+	<-sem
+}
 
 // Ping checks connectivity (readiness probe).
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
-// Migrate applies embedded migrations once each. An advisory lock makes it
-// safe when several replicas start at the same time.
+// Migrate applies embedded migrations once each, in lexical order, each in
+// its own transaction. A session advisory lock makes concurrent starts safe:
+// one replica migrates, the others wait and then find nothing to do.
+//
+// Migrations run on a dedicated connection taken out of the pool, with the
+// request timeouts (lock_timeout, statement_timeout) switched off: waiting for
+// another replica's migration, or slow DDL on a large table, must not fail
+// start-up. The caller's context still bounds the whole run. The connection is
+// closed afterwards, which also releases the lock, so the relaxed settings
+// never reach a request.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	conn, err := pool.Acquire(ctx)
+	pc, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Release()
+	conn := pc.Hijack()
+	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
+
+	if _, err := conn.Exec(ctx, `SET lock_timeout = 0`); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, `SET statement_timeout = 0`); err != nil {
+		return err
+	}
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockID); err != nil {
 		return err
 	}
-	defer conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrationLockID) //nolint:errcheck
-
 	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return err
@@ -102,11 +184,30 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-func notFound(err error) error {
+// SeedDemoData inserts the demo dealership, staff, service types, customers
+// and vehicles. It is idempotent and is not a migration: production databases
+// never get demo rows. cmd/api runs it only when SEED_DEMO_DATA=true.
+func SeedDemoData(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx, migrations.DemoSeed)
+	return err
+}
+
+// mapReadError translates read errors: no rows becomes domain.ErrNotFound and
+// a statement timeout becomes domain.ErrUnavailable, so the client gets a 503
+// it can retry instead of a 500.
+func mapReadError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.ErrNotFound
 	}
+	if isQueryCanceled(err) {
+		return domain.ErrUnavailable
+	}
 	return err
+}
+
+func isQueryCanceled(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == sqlStateQueryCanceled
 }
 
 // GetDealership implements booking.Store.
@@ -122,7 +223,7 @@ func (s *Store) GetDealership(ctx context.Context, id uuid.UUID) (domain.Dealers
 		       (EXTRACT(HOUR FROM closes_at) * 60 + EXTRACT(MINUTE FROM closes_at))::int
 		FROM dealership WHERE id = $1`, id).Scan(&d.ID, &d.Name, &tz, &opens, &closes)
 	if err != nil {
-		return d, notFound(err)
+		return d, mapReadError(err)
 	}
 	if d.Location, err = time.LoadLocation(tz); err != nil {
 		return d, fmt.Errorf("dealership %s has invalid timezone %q: %w", id, tz, err)
@@ -134,13 +235,13 @@ func (s *Store) GetDealership(ctx context.Context, id uuid.UUID) (domain.Dealers
 // GetServiceType implements booking.Store.
 func (s *Store) GetServiceType(ctx context.Context, id uuid.UUID) (domain.ServiceType, error) {
 	var (
-		st  domain.ServiceType
-		min int
+		st      domain.ServiceType
+		minutes int
 	)
 	err := s.pool.QueryRow(ctx, `SELECT id, name, duration_minutes, required_skill FROM service_type WHERE id = $1`, id).
-		Scan(&st.ID, &st.Name, &min, &st.RequiredSkill)
-	st.Duration = time.Duration(min) * time.Minute
-	return st, notFound(err)
+		Scan(&st.ID, &st.Name, &minutes, &st.RequiredSkill)
+	st.Duration = time.Duration(minutes) * time.Minute
+	return st, mapReadError(err)
 }
 
 // GetVehicle implements booking.Store.
@@ -148,7 +249,7 @@ func (s *Store) GetVehicle(ctx context.Context, id uuid.UUID) (domain.Vehicle, e
 	var v domain.Vehicle
 	err := s.pool.QueryRow(ctx, `SELECT id, customer_id, vin, make, model FROM vehicle WHERE id = $1`, id).
 		Scan(&v.ID, &v.CustomerID, &v.VIN, &v.Make, &v.Model)
-	return v, notFound(err)
+	return v, mapReadError(err)
 }
 
 // querier is satisfied by both the pool (lock-free reads) and a transaction
@@ -159,15 +260,26 @@ type querier interface {
 
 // LoadCapacity implements booking.Store. It takes no locks.
 func (s *Store) LoadCapacity(ctx context.Context, dealershipID uuid.UUID, w domain.Interval) (domain.Capacity, error) {
-	return loadCapacity(ctx, s.pool, dealershipID, w)
+	c, err := loadCapacity(ctx, s.pool, dealershipID, w)
+	return c, mapReadError(err)
 }
 
 // loadCapacity reads technicians and bays with their overlapping confirmed
-// bookings. The overlap filter (&&) is served by the GiST indexes that back
-// the exclusion constraints.
+// bookings, both ordered by name. The overlap filter (&&) is served by the
+// GiST indexes that back the exclusion constraints.
 func loadCapacity(ctx context.Context, q querier, dealershipID uuid.UUID, w domain.Interval) (domain.Capacity, error) {
-	var c domain.Capacity
+	techs, err := loadTechnicians(ctx, q, dealershipID, w)
+	if err != nil {
+		return domain.Capacity{}, err
+	}
+	bays, err := loadBays(ctx, q, dealershipID, w)
+	if err != nil {
+		return domain.Capacity{}, err
+	}
+	return domain.Capacity{Technicians: techs, Bays: bays}, nil
+}
 
+func loadTechnicians(ctx context.Context, q querier, dealershipID uuid.UUID, w domain.Interval) ([]domain.Technician, error) {
 	rows, err := q.Query(ctx, `
 		SELECT t.id, t.name, t.skills, lower(a.slot), upper(a.slot)
 		FROM technician t
@@ -176,8 +288,10 @@ func loadCapacity(ctx context.Context, q querier, dealershipID uuid.UUID, w doma
 		WHERE t.dealership_id = $1
 		ORDER BY t.name, t.id, lower(a.slot)`, dealershipID, w.Start, w.End)
 	if err != nil {
-		return c, err
+		return nil, err
 	}
+	defer rows.Close()
+	var out []domain.Technician
 	for rows.Next() {
 		var (
 			id         uuid.UUID
@@ -186,21 +300,21 @@ func loadCapacity(ctx context.Context, q querier, dealershipID uuid.UUID, w doma
 			start, end *time.Time
 		)
 		if err := rows.Scan(&id, &name, &skills, &start, &end); err != nil {
-			return c, err
+			return nil, err
 		}
-		if n := len(c.Technicians); n == 0 || c.Technicians[n-1].ID != id {
-			c.Technicians = append(c.Technicians, domain.Technician{Resource: domain.Resource{ID: id, Name: name}, Skills: skills})
+		if n := len(out); n == 0 || out[n-1].ID != id {
+			out = append(out, domain.Technician{Resource: domain.Resource{ID: id, Name: name}, Skills: skills})
 		}
 		if start != nil {
-			t := &c.Technicians[len(c.Technicians)-1]
+			t := &out[len(out)-1]
 			t.Busy = append(t.Busy, domain.Interval{Start: *start, End: *end})
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return c, err
-	}
+	return out, rows.Err()
+}
 
-	rows, err = q.Query(ctx, `
+func loadBays(ctx context.Context, q querier, dealershipID uuid.UUID, w domain.Interval) ([]domain.Resource, error) {
+	rows, err := q.Query(ctx, `
 		SELECT b.id, b.name, lower(a.slot), upper(a.slot)
 		FROM service_bay b
 		LEFT JOIN appointment a
@@ -208,8 +322,10 @@ func loadCapacity(ctx context.Context, q querier, dealershipID uuid.UUID, w doma
 		WHERE b.dealership_id = $1
 		ORDER BY b.name, b.id, lower(a.slot)`, dealershipID, w.Start, w.End)
 	if err != nil {
-		return c, err
+		return nil, err
 	}
+	defer rows.Close()
+	var out []domain.Resource
 	for rows.Next() {
 		var (
 			id         uuid.UUID
@@ -217,17 +333,17 @@ func loadCapacity(ctx context.Context, q querier, dealershipID uuid.UUID, w doma
 			start, end *time.Time
 		)
 		if err := rows.Scan(&id, &name, &start, &end); err != nil {
-			return c, err
+			return nil, err
 		}
-		if n := len(c.Bays); n == 0 || c.Bays[n-1].ID != id {
-			c.Bays = append(c.Bays, domain.Resource{ID: id, Name: name})
+		if n := len(out); n == 0 || out[n-1].ID != id {
+			out = append(out, domain.Resource{ID: id, Name: name})
 		}
 		if start != nil {
-			b := &c.Bays[len(c.Bays)-1]
+			b := &out[len(out)-1]
 			b.Busy = append(b.Busy, domain.Interval{Start: *start, End: *end})
 		}
 	}
-	return c, rows.Err()
+	return out, rows.Err()
 }
 
 // lockDealership takes the transaction-scoped write lock for one dealership.
@@ -237,34 +353,42 @@ const lockDealership = `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 
 // Reserve implements booking.Store.
 //
 // One short transaction per booking: take the dealership's advisory lock,
-// read capacity, let the caller pick a technician and bay, insert, commit.
-// Under READ COMMITTED each statement sees everything committed before it
-// started, and the previous lock holder committed before releasing the lock,
-// so the read is never stale and two bookings for one dealership can never
-// pick the same free pair.
-//
-// History: the first version read capacity without the lock and only
-// serialized the INSERT, retrying up to 3 times on 23P01. A burst for one slot
-// then made every request pick the same "first free" pair; after 3 lost races
-// requests were refused while technicians and bays were still free. Reading
-// inside the lock removes that failure mode and the retry loop with it.
-// Earlier still, inserts without any lock deadlocked (40P01) when they clashed
-// on both the technician and bay constraints.
-//
-// The exclusion constraints stay as the final guarantee.
-func (s *Store) Reserve(ctx context.Context, dealershipID uuid.UUID, slot domain.Interval,
-	pick func(domain.Capacity) (domain.Appointment, error),
-) (domain.Appointment, error) {
+// check the idempotency key, read capacity, let the caller pick a technician
+// and bay, insert, commit. Under READ COMMITTED each statement sees everything
+// committed before it started, and the previous lock holder committed before
+// releasing the lock, so the read is never stale and two bookings for one
+// dealership never pick the same free pair. The exclusion constraints remain
+// the final guarantee.
+func (s *Store) Reserve(ctx context.Context, r booking.ReserveRequest) (domain.Appointment, error) {
+	if !s.writers.enter(ctx, r.DealershipID) {
+		if err := ctx.Err(); err != nil {
+			return domain.Appointment{}, err
+		}
+		return domain.Appointment{}, domain.ErrUnavailable
+	}
+	defer s.writers.leave(r.DealershipID)
+
 	var appt domain.Appointment
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, lockDealership, dealershipID); err != nil {
+		if _, err := tx.Exec(ctx, lockDealership, r.DealershipID); err != nil {
 			return err
 		}
-		c, err := loadCapacity(ctx, tx, dealershipID, slot)
+		if r.IdempotencyKey != "" {
+			var exists bool
+			if err := tx.QueryRow(ctx,
+				`SELECT EXISTS (SELECT 1 FROM appointment WHERE customer_id = $1 AND idempotency_key = $2)`,
+				r.CustomerID, r.IdempotencyKey).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return domain.ErrDuplicateIdempotency
+			}
+		}
+		c, err := loadCapacity(ctx, tx, r.DealershipID, r.Slot)
 		if err != nil {
 			return err
 		}
-		if appt, err = pick(c); err != nil {
+		if appt, err = r.Pick(c); err != nil {
 			return err
 		}
 		return insert(ctx, tx, appt)
@@ -273,18 +397,6 @@ func (s *Store) Reserve(ctx context.Context, dealershipID uuid.UUID, slot domain
 		return domain.Appointment{}, mapWriteError(err)
 	}
 	return appt, nil
-}
-
-// InsertAppointment stores a fully specified appointment under the same
-// dealership lock, without choosing resources. Tests use it to set up
-// fixtures and to exercise the constraints directly.
-func (s *Store) InsertAppointment(ctx context.Context, a domain.Appointment) error {
-	return mapWriteError(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, lockDealership, a.DealershipID); err != nil {
-			return err
-		}
-		return insert(ctx, tx, a)
-	}))
 }
 
 func insert(ctx context.Context, tx pgx.Tx, a domain.Appointment) error {
@@ -302,26 +414,29 @@ func insert(ctx context.Context, tx pgx.Tx, a domain.Appointment) error {
 }
 
 // mapWriteError translates PostgreSQL errors into domain errors. Errors that
-// are not PostgreSQL errors (for example domain.ErrNoCapacity from pick) pass
+// are not PostgreSQL errors (for example domain.ErrNoCapacity from Pick) pass
 // through unchanged.
 func mapWriteError(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch {
-		case pgErr.Code == sqlStateLockNotAvailable:
-			// Another writer held the dealership lock past LockTimeout. Waiting
-			// longer would pile up requests: let the client retry.
+		case pgErr.Code == sqlStateLockNotAvailable, pgErr.Code == sqlStateQueryCanceled:
+			// Another writer held the dealership lock past LockTimeout, or a
+			// statement ran past StatementTimeout. Waiting longer would pile up
+			// requests: let the client retry.
 			return domain.ErrUnavailable
 		case pgErr.Code == sqlStateDeadlock:
-			// Same-dealership bookings cannot deadlock (they are serialized).
-			// Possible only for the same vehicle booked at two dealerships at once.
+			// Unreachable through Reserve: each transaction makes one insert
+			// under one dealership lock, so there is no lock cycle. Mapped so
+			// that a future writer which breaks that rule fails as a retryable
+			// 503, not a 500.
 			return fmt.Errorf("%w: deadlock", domain.ErrConflict)
 		case pgErr.Code == sqlStateExclusionViolation && pgErr.ConstraintName == vehicleOverlapConstraint:
 			// Not retryable: picking another technician or bay cannot help.
 			return domain.ErrVehicleAlreadyBooked
 		case pgErr.Code == sqlStateExclusionViolation:
-			// Technician or bay taken: impossible through Reserve, kept as a
-			// safety net for writers that bypass the lock.
+			// Technician or bay taken: impossible through Reserve (the read
+			// happens under the lock). Kept for writers that bypass the lock.
 			return fmt.Errorf("%w: %s", domain.ErrConflict, pgErr.ConstraintName)
 		case pgErr.Code == sqlStateUniqueViolation && pgErr.ConstraintName == idempotencyConstraint:
 			return domain.ErrDuplicateIdempotency
@@ -343,7 +458,7 @@ func scanAppointment(row pgx.Row) (domain.Appointment, error) {
 	err := row.Scan(&a.ID, &a.DealershipID, &a.CustomerID, &a.VehicleID, &a.ServiceTypeID,
 		&a.TechnicianID, &a.TechnicianName, &a.BayID, &a.BayName, &a.Slot.Start, &a.Slot.End,
 		&a.Status, &a.IdempotencyKey, &a.CreatedAt)
-	return a, notFound(err)
+	return a, mapReadError(err)
 }
 
 // GetAppointment implements booking.Store.
@@ -352,8 +467,9 @@ func (s *Store) GetAppointment(ctx context.Context, id uuid.UUID) (domain.Appoin
 }
 
 // GetAppointmentByIdempotencyKey implements booking.Store.
-func (s *Store) GetAppointmentByIdempotencyKey(ctx context.Context, key string) (domain.Appointment, error) {
-	return scanAppointment(s.pool.QueryRow(ctx, fmt.Sprintf(selectAppointment, "appointment")+` WHERE a.idempotency_key = $1`, key))
+func (s *Store) GetAppointmentByIdempotencyKey(ctx context.Context, customerID uuid.UUID, key string) (domain.Appointment, error) {
+	return scanAppointment(s.pool.QueryRow(ctx, fmt.Sprintf(selectAppointment, "appointment")+
+		` WHERE a.customer_id = $1 AND a.idempotency_key = $2`, customerID, key))
 }
 
 // CancelAppointment implements booking.Store. The status guard in the UPDATE

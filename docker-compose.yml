@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     environment:
       POSTGRES_USER: scheduler
       # Local demo credentials only. Production reads secrets from a secret manager.
@@ -19,6 +19,8 @@ services:
     environment:
       DATABASE_URL: postgres://scheduler:scheduler@db:5432/scheduler?sslmode=disable
       PORT: "8080"
+      # Demo rows (one dealership, staff, customers). Never set in production.
+      SEED_DEMO_DATA: "true"
     ports:
       - "${API_PORT:-8080}:8080"
     depends_on:

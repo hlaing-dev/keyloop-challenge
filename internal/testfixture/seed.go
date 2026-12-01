@@ -1,7 +1,7 @@
-// Package seed holds the demo data IDs. The same rows are inserted by
-// migrations/002_seed.sql, and Memory() builds an equivalent in-memory store
-// so unit tests and the real database share one fixture.
-package seed
+// Package testfixture holds the demo data IDs and Memory(), an in-memory
+// store loaded with the same rows as migrations/demo/seed.sql, so unit tests
+// and the real database share one fixture. Only test files import it.
+package testfixture
 
 import (
 	"time"

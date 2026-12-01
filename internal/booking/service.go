@@ -24,23 +24,39 @@ type Store interface {
 	// by name, each with their confirmed bookings overlapping window. It takes
 	// no locks; Availability uses it.
 	LoadCapacity(ctx context.Context, dealershipID uuid.UUID, window domain.Interval) (domain.Capacity, error)
-	// Reserve books one appointment atomically. While holding the
-	// dealership's write lock it loads capacity for slot, calls pick to choose
-	// the technician and bay, and inserts the appointment pick returns. No
-	// other booking for the same dealership can run in between, so pick always
-	// sees every committed booking. Errors from pick are returned unchanged.
-	// Insert errors: domain.ErrVehicleAlreadyBooked if the vehicle already has
-	// an overlapping confirmed booking, domain.ErrDuplicateIdempotency if the
-	// idempotency key is taken, domain.ErrUnavailable if the lock could not be
-	// taken in time, and domain.ErrConflict if a technician or bay constraint
-	// still fired (only possible for a writer that bypasses the lock).
-	Reserve(ctx context.Context, dealershipID uuid.UUID, slot domain.Interval,
-		pick func(domain.Capacity) (domain.Appointment, error)) (domain.Appointment, error)
+	// Reserve books one appointment atomically; see ReserveRequest.
+	Reserve(ctx context.Context, r ReserveRequest) (domain.Appointment, error)
 	GetAppointment(ctx context.Context, id uuid.UUID) (domain.Appointment, error)
-	GetAppointmentByIdempotencyKey(ctx context.Context, key string) (domain.Appointment, error)
+	// GetAppointmentByIdempotencyKey finds the appointment a customer created
+	// with key. Keys are scoped per customer.
+	GetAppointmentByIdempotencyKey(ctx context.Context, customerID uuid.UUID, key string) (domain.Appointment, error)
 	// CancelAppointment sets status to cancelled. Returns domain.ErrAlreadyCancelled
 	// if it was not confirmed.
 	CancelAppointment(ctx context.Context, id uuid.UUID) (domain.Appointment, error)
+}
+
+// ReserveRequest is one booking attempt. While holding the dealership's write
+// lock, the store:
+//
+//  1. returns domain.ErrDuplicateIdempotency if the customer already has an
+//     appointment with IdempotencyKey (so a retry is answered with the
+//     original booking even when the slot has filled up since);
+//  2. loads capacity for Slot and calls Pick, returning Pick's error
+//     unchanged (for example domain.ErrNoCapacity);
+//  3. inserts the appointment Pick returns.
+//
+// No other booking for the same dealership can run in between, so Pick sees
+// every committed booking. Insert errors: domain.ErrVehicleAlreadyBooked,
+// domain.ErrDuplicateIdempotency, domain.ErrUnavailable (lock or statement
+// timeout, or too many bookings already waiting at this dealership), and
+// domain.ErrConflict if a technician or bay constraint still fires, which
+// only a writer that bypasses the lock can cause.
+type ReserveRequest struct {
+	DealershipID   uuid.UUID
+	Slot           domain.Interval
+	CustomerID     uuid.UUID
+	IdempotencyKey string // empty when the client sent none
+	Pick           func(domain.Capacity) (domain.Appointment, error)
 }
 
 // Metrics is the narrow observability port the service reports into.
@@ -103,7 +119,7 @@ type BookCommand struct {
 // is true when an earlier booking was returned for a repeated idempotency key.
 func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment, bool, error) {
 	if cmd.IdempotencyKey != "" {
-		existing, err := s.store.GetAppointmentByIdempotencyKey(ctx, cmd.IdempotencyKey)
+		existing, err := s.store.GetAppointmentByIdempotencyKey(ctx, cmd.CustomerID, cmd.IdempotencyKey)
 		switch {
 		case err == nil:
 			return s.replay(existing, cmd)
@@ -128,26 +144,29 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment
 	// no other booking for this dealership can commit in between, every free
 	// pair is usable and "no capacity" means exactly that. The database
 	// exclusion constraints remain the final guarantee.
-	appt, err := s.store.Reserve(ctx, dealer.ID, slot, func(c domain.Capacity) (domain.Appointment, error) {
-		alloc, ok := domain.PickResources(c, st.RequiredSkill, slot)
-		if !ok {
-			return domain.Appointment{}, domain.ErrNoCapacity
-		}
-		return domain.Appointment{
-			ID:             uuid.New(),
-			DealershipID:   dealer.ID,
-			CustomerID:     cmd.CustomerID,
-			VehicleID:      cmd.VehicleID,
-			ServiceTypeID:  st.ID,
-			TechnicianID:   alloc.Technician.ID,
-			TechnicianName: alloc.Technician.Name,
-			BayID:          alloc.Bay.ID,
-			BayName:        alloc.Bay.Name,
-			Slot:           slot,
-			Status:         domain.StatusConfirmed,
-			IdempotencyKey: cmd.IdempotencyKey,
-			CreatedAt:      s.now().UTC(),
-		}, nil
+	appt, err := s.store.Reserve(ctx, ReserveRequest{
+		DealershipID: dealer.ID, Slot: slot, CustomerID: cmd.CustomerID, IdempotencyKey: cmd.IdempotencyKey,
+		Pick: func(c domain.Capacity) (domain.Appointment, error) {
+			alloc, ok := domain.PickResources(c, st.RequiredSkill, slot)
+			if !ok {
+				return domain.Appointment{}, domain.ErrNoCapacity
+			}
+			return domain.Appointment{
+				ID:             uuid.New(),
+				DealershipID:   dealer.ID,
+				CustomerID:     cmd.CustomerID,
+				VehicleID:      cmd.VehicleID,
+				ServiceTypeID:  st.ID,
+				TechnicianID:   alloc.Technician.ID,
+				TechnicianName: alloc.Technician.Name,
+				BayID:          alloc.Bay.ID,
+				BayName:        alloc.Bay.Name,
+				Slot:           slot,
+				Status:         domain.StatusConfirmed,
+				IdempotencyKey: cmd.IdempotencyKey,
+				CreatedAt:      s.now().UTC(),
+			}, nil
+		},
 	})
 	switch {
 	case err == nil:
@@ -165,17 +184,15 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (domain.Appointment
 		s.metrics.BookingOutcome("unavailable")
 		return domain.Appointment{}, false, err
 	case errors.Is(err, domain.ErrConflict):
-		// Cannot come from another booking at this dealership (the lock
-		// serializes those). It means a rare cross-dealership deadlock on the
-		// same vehicle, or a writer that bypassed the lock. Free capacity may
-		// still exist, so do not claim "no capacity": ask the client to retry,
-		// which its Idempotency-Key makes safe.
+		// Only a writer that bypasses the dealership lock can cause this.
+		// Capacity may still be free, so do not claim "no capacity": ask the
+		// client to retry, which its Idempotency-Key makes safe.
 		s.metrics.BookingOutcome("conflict")
 		s.log.WarnContext(ctx, "booking conflict despite dealership lock", "error", err)
 		return domain.Appointment{}, false, fmt.Errorf("%w: %v", domain.ErrUnavailable, err)
 	case errors.Is(err, domain.ErrDuplicateIdempotency):
-		// A concurrent request with the same key won the race.
-		existing, gerr := s.store.GetAppointmentByIdempotencyKey(ctx, cmd.IdempotencyKey)
+		// An earlier or concurrent request with the same key already booked.
+		existing, gerr := s.store.GetAppointmentByIdempotencyKey(ctx, cmd.CustomerID, cmd.IdempotencyKey)
 		if gerr != nil {
 			return domain.Appointment{}, false, gerr
 		}
