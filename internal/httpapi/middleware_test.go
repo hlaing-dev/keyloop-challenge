@@ -25,7 +25,9 @@ func TestPanicBeforeWritingReturnsJSON500(t *testing.T) {
 	}
 }
 
-func TestPanicAfterWritingDoesNotWriteASecondResponse(t *testing.T) {
+// After the response has started, a clean 500 is impossible: the middleware
+// re-panics with http.ErrAbortHandler so net/http drops the connection.
+func TestPanicAfterWritingAbortsTheConnection(t *testing.T) {
 	s := testServer()
 	h := s.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusCreated)
@@ -33,10 +35,15 @@ func TestPanicAfterWritingDoesNotWriteASecondResponse(t *testing.T) {
 		panic("boom")
 	}))
 	rec := httptest.NewRecorder()
+	defer func() {
+		if p := recover(); p != http.ErrAbortHandler {
+			t.Errorf("recovered %v, want http.ErrAbortHandler", p)
+		}
+		if rec.Body.String() != `{"ok":true}` {
+			t.Errorf("body = %q, want no second response written", rec.Body)
+		}
+	}()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/x", nil))
-	if rec.Code != http.StatusCreated || rec.Body.String() != `{"ok":true}` {
-		t.Errorf("got %d %q, want the original 201 body untouched", rec.Code, rec.Body)
-	}
 }
 
 func TestClientThatWentAwayIsNotA500(t *testing.T) {

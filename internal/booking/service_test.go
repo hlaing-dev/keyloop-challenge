@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -538,7 +539,7 @@ func TestDaySchedule(t *testing.T) {
 		t.Errorf("unknown dealership: err = %v", err)
 	}
 
-	mine, err := svc.CustomerAppointments(context.Background(), seed.CustomerJane)
+	mine, _, err := svc.CustomerAppointments(context.Background(), seed.CustomerJane, nil, 50)
 	if err != nil || len(mine) != 2 || mine[0].ID != early.ID {
 		t.Errorf("Jane's appointments = %v, %v", mine, err)
 	}
@@ -569,5 +570,74 @@ func TestDayScheduleUsesTheDealershipsLocalDay(t *testing.T) {
 	tuesday, _ := svc.DaySchedule(context.Background(), dealer, time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC), "")
 	if len(tuesday.Appointments) != 0 {
 		t.Errorf("Tuesday = %+v, want empty (the booking is on Monday local time)", tuesday.Appointments)
+	}
+}
+
+func TestCancel_NotAfterTheAppointmentStarted(t *testing.T) {
+	store := seed.Memory()
+	svc, _ := newService(t, store)
+	a := mustBook(t, svc, cmd(seed.OilChange, mon(10, 0)))
+
+	during := booking.New(store, booking.WithClock(func() time.Time { return mon(10, 30) }))
+	if _, err := during.Cancel(context.Background(), a.ID); !errors.Is(err, domain.ErrAppointmentStarted) {
+		t.Errorf("cancel during the job: err = %v, want ErrAppointmentStarted", err)
+	}
+	if _, err := svc.Cancel(context.Background(), a.ID); err != nil {
+		t.Errorf("cancel before the start: %v", err)
+	}
+	// Already cancelled stays "already cancelled", even after the start time.
+	if _, err := during.Cancel(context.Background(), a.ID); !errors.Is(err, domain.ErrAlreadyCancelled) {
+		t.Errorf("second cancel: err = %v, want ErrAlreadyCancelled", err)
+	}
+}
+
+// A service no technician here can do is a 422 that will never succeed, not
+// "no capacity, try later".
+func TestBook_ServiceNotOfferedAtTheDealership(t *testing.T) {
+	store := seed.Memory()
+	dealer := uuid.New()
+	store.AddDealership(domain.Dealership{ID: dealer, Name: "Small", Location: time.UTC, Opens: domain.NewClockTime(8, 0), Closes: domain.NewClockTime(18, 0)})
+	store.AddTechnician(dealer, domain.Technician{Resource: domain.Resource{ID: uuid.New(), Name: "Dan"}, Skills: []string{"general"}})
+	store.AddBay(dealer, domain.Resource{ID: uuid.New(), Name: "Bay A"})
+	svc, m := newService(t, store)
+
+	c := cmd(seed.TyreChange, mon(10, 0))
+	c.DealershipID = dealer
+	if _, _, err := svc.Book(context.Background(), c); !errors.Is(err, domain.ErrServiceNotOffered) || errors.Is(err, domain.ErrNoCapacity) {
+		t.Errorf("err = %v, want ErrServiceNotOffered", err)
+	}
+	if m.get("not_offered") != 1 {
+		t.Errorf("not_offered outcome = %d, want 1", m.get("not_offered"))
+	}
+}
+
+// Pages follow (start, id) order without gaps or repeats, and the last page
+// has no cursor.
+func TestCustomerAppointmentsArePaged(t *testing.T) {
+	svc, _ := newService(t, seed.Memory())
+	var want []uuid.UUID
+	for _, h := range []int{9, 11, 13, 15, 17} { // booked in this order, read back in start order
+		want = append(want, mustBook(t, svc, cmd(seed.TyreChange, mon(h, 0))).ID)
+	}
+	var got []uuid.UUID
+	var after *booking.AppointmentCursor
+	for pages := 0; ; pages++ {
+		page, next, err := svc.CustomerAppointments(context.Background(), seed.CustomerJane, after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range page {
+			got = append(got, a.ID)
+		}
+		if next == nil {
+			if pages != 2 || len(page) != 1 {
+				t.Errorf("last page: pages=%d size=%d, want the third page with 1 item", pages, len(page))
+			}
+			break
+		}
+		after = next
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("paged = %v, want %v", got, want)
 	}
 }

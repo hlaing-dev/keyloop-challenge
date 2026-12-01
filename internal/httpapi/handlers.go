@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,14 +21,7 @@ const readyTimeout = 2 * time.Second
 
 func (s *Server) book(w http.ResponseWriter, r *http.Request) {
 	var req bookRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		detail := "The request body must be a JSON object with the documented fields: " + err.Error() + "."
-		if errors.Is(err, io.EOF) {
-			detail = "The request body is empty; send a JSON object with the documented fields."
-		}
-		s.writeProblem(w, r, http.StatusBadRequest, "invalid_json", detail, nil)
+	if !s.decodeJSON(w, r, &req) {
 		return
 	}
 	cmd, errs := req.toCommand(r.Header.Get("Idempotency-Key"))
@@ -118,16 +113,19 @@ func (s *Server) customerVehicles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) customerAppointments(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.pathID(w, r)
-	if !ok {
+	q, errs := parseCustomerAppointmentsQuery(r.PathValue("id"), r.URL.Query())
+	if len(errs) > 0 {
+		s.writeValidation(w, r, errs)
 		return
 	}
-	as, err := s.svc.CustomerAppointments(r.Context(), id)
+	page, next, err := s.svc.CustomerAppointments(r.Context(), q.CustomerID, q.After, q.Limit)
 	if err != nil {
 		s.writeDomainError(w, r, err)
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, customerAppointmentsResponse{CustomerID: id, Appointments: newAppointmentList(as)})
+	s.writeJSON(w, r, http.StatusOK, customerAppointmentsResponse{
+		CustomerID: q.CustomerID, Appointments: newAppointmentList(page), NextCursor: encodeCursor(next),
+	})
 }
 
 func (s *Server) daySchedule(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +156,40 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+// decodeJSON reads a JSON body into v, writing the problem response itself
+// when it cannot: 415 for another content type (which also stops a browser
+// page on another origin from sending a "simple" text/plain request without
+// a CORS preflight), 413 above maxBodyBytes, and 400 for malformed JSON,
+// unknown fields or anything after the object.
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		s.writeProblem(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type",
+			"Send the body as application/json.", nil)
+		return false
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(v)
+	if err == nil && dec.More() {
+		err = errors.New("unexpected data after the JSON object")
+	}
+	var tooLarge *http.MaxBytesError
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &tooLarge):
+		s.writeProblem(w, r, http.StatusRequestEntityTooLarge, "payload_too_large",
+			"The request body is larger than "+strconv.Itoa(maxBodyBytes/1024)+" KB.", nil)
+	case errors.Is(err, io.EOF):
+		s.writeProblem(w, r, http.StatusBadRequest, "invalid_json",
+			"The request body is empty; send a JSON object with the documented fields.", nil)
+	default:
+		s.writeProblem(w, r, http.StatusBadRequest, "invalid_json",
+			"The request body must be a JSON object with the documented fields: "+err.Error()+".", nil)
+	}
+	return false
 }
 
 // pathID parses the {id} path value, writing a 400 if it is not a UUID.

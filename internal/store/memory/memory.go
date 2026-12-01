@@ -298,7 +298,6 @@ func (s *Store) ListAppointments(_ context.Context, f booking.AppointmentFilter)
 	for _, a := range s.appts {
 		switch {
 		case f.DealershipID != uuid.Nil && a.DealershipID != f.DealershipID,
-			f.CustomerID != uuid.Nil && a.CustomerID != f.CustomerID,
 			f.Status != "" && a.Status != f.Status,
 			!f.Overlapping.Start.IsZero() && !a.Slot.Overlaps(f.Overlapping):
 			continue
@@ -311,5 +310,33 @@ func (s *Store) ListAppointments(_ context.Context, f booking.AppointmentFilter)
 		}
 		return out[i].TechnicianName < out[j].TechnicianName
 	})
+	return out, nil
+}
+
+// ListCustomerAppointments implements booking.Store.
+func (s *Store) ListCustomerAppointments(_ context.Context, customerID uuid.UUID, after *booking.AppointmentCursor, limit int) ([]domain.Appointment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []domain.Appointment{}
+	for _, a := range s.appts {
+		if a.CustomerID == customerID {
+			out = append(out, a)
+		}
+	}
+	less := func(a, b domain.Appointment) bool {
+		if !a.Slot.Start.Equal(b.Slot.Start) {
+			return a.Slot.Start.Before(b.Slot.Start)
+		}
+		return a.ID.String() < b.ID.String()
+	}
+	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
+	if after != nil {
+		cut := domain.Appointment{ID: after.ID, Slot: domain.Interval{Start: after.Start}}
+		i := sort.Search(len(out), func(i int) bool { return less(cut, out[i]) })
+		out = out[i:]
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
 }

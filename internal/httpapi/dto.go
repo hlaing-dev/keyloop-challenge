@@ -1,7 +1,11 @@
 package httpapi
 
 import (
+	"encoding/base64"
 	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,8 +17,9 @@ import (
 // Wire types. The domain package has no JSON tags; this file is the only
 // place that decides what the API looks like.
 
-// maxIdempotencyKeyLen bounds the Idempotency-Key header.
-const maxIdempotencyKeyLen = 128
+// idempotencyKeyPattern: 1 to 128 visible ASCII characters. Anything else
+// (control bytes, non-ASCII) is rejected here, before it reaches the database.
+var idempotencyKeyPattern = regexp.MustCompile(`^[\x21-\x7E]{1,128}$`)
 
 // fieldProblem points at one invalid input by where it was sent, following
 // RFC 9457: a JSON Pointer into the body, a path or query parameter, or a
@@ -86,8 +91,8 @@ func (req bookRequest) toCommand(idempotencyKey string) (booking.BookCommand, fi
 		errs.body("start_time", "must be a whole minute (no seconds), e.g. 2026-12-07T10:00:00Z")
 	}
 	cmd.Start = start
-	if len(idempotencyKey) > maxIdempotencyKeyLen {
-		errs.header("Idempotency-Key", "must be at most 128 characters")
+	if idempotencyKey != "" && !idempotencyKeyPattern.MatchString(idempotencyKey) {
+		errs.header("Idempotency-Key", "must be 1 to 128 visible ASCII characters")
 	}
 	return cmd, errs
 }
@@ -261,6 +266,66 @@ func newAppointmentList(as []domain.Appointment) []appointmentResponse {
 type customerAppointmentsResponse struct {
 	CustomerID   uuid.UUID             `json:"customer_id"`
 	Appointments []appointmentResponse `json:"appointments"`
+	// NextCursor fetches the following page; absent on the last page.
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// defaultPageSize is the page size when the client sends no limit.
+const defaultPageSize = 50
+
+// customerAppointmentsQuery is the input of GET /v1/customers/{id}/appointments.
+type customerAppointmentsQuery struct {
+	CustomerID uuid.UUID
+	After      *booking.AppointmentCursor
+	Limit      int
+}
+
+func parseCustomerAppointmentsQuery(customerID string, q url.Values) (customerAppointmentsQuery, fieldErrors) {
+	var errs fieldErrors
+	out := customerAppointmentsQuery{CustomerID: errs.paramUUID("id", customerID), Limit: defaultPageSize}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > booking.MaxPageSize {
+			errs.param("limit", "must be a number from 1 to "+strconv.Itoa(booking.MaxPageSize))
+		}
+		out.Limit = n
+	}
+	if v := q.Get("cursor"); v != "" {
+		c, ok := decodeCursor(v)
+		if !ok {
+			errs.param("cursor", "must be a next_cursor value returned by this endpoint")
+		}
+		out.After = c
+	}
+	return out, errs
+}
+
+// Cursors are opaque to clients: base64url of "<start RFC 3339>|<id>".
+func encodeCursor(c *booking.AppointmentCursor) string {
+	if c == nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(c.Start.UTC().Format(time.RFC3339Nano) + "|" + c.ID.String()))
+}
+
+func decodeCursor(s string) (*booking.AppointmentCursor, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return nil, false
+	}
+	startText, idText, ok := strings.Cut(string(raw), "|")
+	if !ok {
+		return nil, false
+	}
+	start, err := time.Parse(time.RFC3339Nano, startText)
+	if err != nil {
+		return nil, false
+	}
+	id, err := uuid.Parse(idText)
+	if err != nil {
+		return nil, false
+	}
+	return &booking.AppointmentCursor{Start: start, ID: id}, true
 }
 
 // dayScheduleQuery is the input of GET /v1/dealerships/{id}/appointments.

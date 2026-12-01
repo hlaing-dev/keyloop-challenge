@@ -33,12 +33,12 @@ INSERT INTO vehicle (id, customer_id, vin, make, model) VALUES
 ON CONFLICT DO NOTHING;
 
 -- One demo appointment with a fixed ID, so GET and cancel work from /docs
--- without typing: Jane's annual service on Monday 21 Jan 2030, 09:00 to 11:00.
+-- without typing: Jane's annual service on Tuesday 22 Jan 2030, 09:00 to 11:00 (a Tuesday, so the Monday demo walkthrough never clashes with it).
 INSERT INTO appointment (id, dealership_id, customer_id, vehicle_id, service_type_id,
                          technician_id, bay_id, slot, status, created_at) VALUES
   ('0a000000-0000-0000-0000-000000000001', 'd1000000-0000-0000-0000-000000000001',
    'c1000000-0000-0000-0000-000000000001', 'f1000000-0000-0000-0000-000000000001',
    'a1000000-0000-0000-0000-000000000002', 'e1000000-0000-0000-0000-000000000001',
-   'b1000000-0000-0000-0000-000000000001', tstzrange('2030-01-21T09:00:00Z', '2030-01-21T11:00:00Z', '[)'),
+   'b1000000-0000-0000-0000-000000000001', tstzrange('2030-01-22T09:00:00Z', '2030-01-22T11:00:00Z', '[)'),
    'confirmed', '2026-12-01T00:00:00Z')
 ON CONFLICT DO NOTHING;

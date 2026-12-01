@@ -144,6 +144,9 @@ func (s *Service) validate(ctx context.Context, cmd BookCommand) (domain.Dealers
 // (PostgreSQL keeps microseconds, Go's clock has nanoseconds).
 func (s *Service) allocate(cmd BookCommand, dealer domain.Dealership, st domain.ServiceType, slot domain.Interval) func(domain.Capacity) (domain.Appointment, error) {
 	return func(c domain.Capacity) (domain.Appointment, error) {
+		if !c.Offers(st.RequiredSkill) {
+			return domain.Appointment{}, domain.ErrServiceNotOffered
+		}
 		alloc, ok := domain.PickResources(c, st.RequiredSkill, slot)
 		if !ok {
 			return domain.Appointment{}, &domain.NoCapacityError{Slot: slot}
@@ -174,6 +177,8 @@ func (s *Service) reservationFailed(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, domain.ErrNoCapacity):
 		s.metrics.BookingOutcome("no_capacity")
+	case errors.Is(err, domain.ErrServiceNotOffered):
+		s.metrics.BookingOutcome("not_offered")
 	case errors.Is(err, domain.ErrVehicleAlreadyBooked):
 		s.metrics.BookingOutcome("vehicle_already_booked")
 	case errors.Is(err, domain.ErrUnavailable):
@@ -285,8 +290,16 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (domain.Appointment, er
 	return a, named(err, "appointment", id)
 }
 
-// Cancel cancels a confirmed appointment and frees its resources.
+// Cancel cancels a confirmed appointment that has not started yet and frees
+// its resources. Once work has started, the day's record must stay as it was.
 func (s *Service) Cancel(ctx context.Context, id uuid.UUID) (domain.Appointment, error) {
+	current, err := s.store.GetAppointment(ctx, id)
+	if err != nil {
+		return domain.Appointment{}, named(err, "appointment", id)
+	}
+	if current.Status == domain.StatusConfirmed && !current.Slot.Start.After(s.now()) {
+		return domain.Appointment{}, domain.ErrAppointmentStarted
+	}
 	a, err := s.store.CancelAppointment(ctx, id)
 	if err == nil {
 		s.log.InfoContext(ctx, "appointment cancelled", "appointment_id", id)

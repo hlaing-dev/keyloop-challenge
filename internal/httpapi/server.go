@@ -29,7 +29,7 @@ type BookingService interface {
 	Dealerships(ctx context.Context) ([]domain.Dealership, error)
 	ServiceTypes(ctx context.Context) ([]domain.ServiceType, error)
 	CustomerVehicles(ctx context.Context, customerID uuid.UUID) ([]domain.Vehicle, error)
-	CustomerAppointments(ctx context.Context, customerID uuid.UUID) ([]domain.Appointment, error)
+	CustomerAppointments(ctx context.Context, customerID uuid.UUID, after *booking.AppointmentCursor, limit int) ([]domain.Appointment, *booking.AppointmentCursor, error)
 	DaySchedule(ctx context.Context, dealershipID uuid.UUID, date time.Time, status string) (booking.DaySchedule, error)
 }
 

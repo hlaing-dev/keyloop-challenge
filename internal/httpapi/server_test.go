@@ -460,3 +460,67 @@ func TestListEndpointErrors(t *testing.T) {
 		t.Errorf("unknown dealership: %d", resp.StatusCode)
 	}
 }
+
+func TestBodyAndHeaderRules(t *testing.T) {
+	ts := newServer(t)
+	post := func(contentType, body string, hdr map[string]string) (*http.Response, map[string]any) {
+		req, _ := http.NewRequest("POST", ts.URL+"/v1/appointments", strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+	valid := bookBody("2026-12-07T10:00:00Z")
+	cases := []struct {
+		name, contentType, body string
+		hdr                     map[string]string
+		status                  int
+		code                    string
+	}{
+		{"text/plain is refused (no CORS-free simple request)", "text/plain", valid, nil, 415, "unsupported_media_type"},
+		{"missing content type", "", valid, nil, 415, "unsupported_media_type"},
+		{"charset parameter is fine", "application/json; charset=utf-8", valid, nil, 201, ""},
+		{"body over 16 KB", "application/json", `{"dealership_id":"` + strings.Repeat("x", 17<<10) + `"}`, nil, 413, "payload_too_large"},
+		{"data after the object", "application/json", valid + `{}`, nil, 400, "invalid_json"},
+		{"non-ASCII idempotency key", "application/json", bookBodyFor(seed.CustomerTom, seed.VehicleTom, "2026-12-07T12:00:00Z"), map[string]string{"Idempotency-Key": "clé-1"}, 400, "validation_failed"},
+	}
+	for _, c := range cases {
+		resp, body := post(c.contentType, c.body, c.hdr)
+		if resp.StatusCode != c.status || (c.code != "" && errCode(body) != c.code) {
+			t.Errorf("%s: got %d %v, want %d %s", c.name, resp.StatusCode, body, c.status, c.code)
+		}
+	}
+}
+
+func TestCustomerAppointmentsPagingOverHTTP(t *testing.T) {
+	ts := newServer(t)
+	for _, start := range []string{"2026-12-07T09:00:00Z", "2026-12-07T11:00:00Z", "2026-12-07T13:00:00Z"} {
+		if resp, body := do(t, "POST", ts.URL+"/v1/appointments", bookBody(start), nil); resp.StatusCode != 201 {
+			t.Fatalf("book %s: %d %v", start, resp.StatusCode, body)
+		}
+	}
+	base := ts.URL + "/v1/customers/" + seed.CustomerJane.String() + "/appointments"
+	_, body := do(t, "GET", base+"?limit=2", "", nil)
+	cursor, _ := body["next_cursor"].(string)
+	if list, _ := body["appointments"].([]any); len(list) != 2 || cursor == "" {
+		t.Fatalf("first page = %v", body)
+	}
+	_, body = do(t, "GET", base+"?limit=2&cursor="+cursor, "", nil)
+	if list, _ := body["appointments"].([]any); len(list) != 1 || body["next_cursor"] != nil {
+		t.Errorf("second page = %v", body)
+	}
+	resp, body := do(t, "GET", base+"?limit=0&cursor=not-a-cursor", "", nil)
+	if resp.StatusCode != 400 || !slices.Equal(problemFields(body), []string{"param:limit", "param:cursor"}) {
+		t.Errorf("bad paging input: %d %v", resp.StatusCode, body)
+	}
+}

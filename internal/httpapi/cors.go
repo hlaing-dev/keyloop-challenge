@@ -59,6 +59,11 @@ func (s *Server) originAllowed(origin string) bool {
 // the browser then refuses to show the response to the calling page.
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.allowedOrigins) > 0 {
+			// The answer depends on these request headers, so caches must
+			// not reuse it across origins, allowed or not.
+			w.Header().Add("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+		}
 		origin := r.Header.Get("Origin")
 		if !s.originAllowed(origin) {
 			next.ServeHTTP(w, r)
@@ -66,7 +71,6 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		}
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", origin)
-		h.Add("Vary", "Origin")
 		h.Set("Access-Control-Expose-Headers", "Location, Idempotent-Replayed, Retry-After, X-Request-ID")
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 			h.Set("Access-Control-Allow-Methods", "GET, POST")

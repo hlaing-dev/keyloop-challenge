@@ -785,7 +785,7 @@ func TestDayScheduleOnPostgres(t *testing.T) {
 	if err != nil || len(confirmed.Appointments) != 1 || confirmed.Appointments[0].ID != early.ID {
 		t.Errorf("confirmed only = %+v, %v", confirmed.Appointments, err)
 	}
-	mine, err := s.CustomerAppointments(ctx, seed.CustomerJane)
+	mine, _, err := s.CustomerAppointments(ctx, seed.CustomerJane, nil, 50)
 	if err != nil || len(mine) != 2 || mine[0].ID != early.ID {
 		t.Errorf("Jane's appointments = %+v, %v", mine, err)
 	}
@@ -795,4 +795,58 @@ func tomCmdPG(st uuid.UUID, start time.Time) booking.BookCommand {
 	c := cmd(st, start)
 	c.CustomerID, c.VehicleID = seed.CustomerTom, seed.VehicleTom
 	return c
+}
+
+// Cancel waiting on a locked row gives up after lock_timeout with
+// ErrUnavailable (a 503 the client can retry), not a 500.
+func TestCancelBlockedByARowLockIsUnavailable(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	a := appt(seed.TechAlice, seed.Bay1, mon(10, 0), mon(11, 0))
+	if err := store.InsertAppointment(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM appointment WHERE id = $1 FOR UPDATE`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "100"
+	short, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer short.Close()
+	if _, err := postgres.New(short).CancelAppointment(ctx, a.ID); !errors.Is(err, domain.ErrUnavailable) {
+		t.Errorf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestCustomerAppointmentsPagedOnPostgres(t *testing.T) {
+	reset(t)
+	ctx := context.Background()
+	s := svc()
+	var want []uuid.UUID
+	for _, h := range []int{9, 11, 13} {
+		a, _, err := s.Book(ctx, cmd(seed.TyreChange, mon(h, 0)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, a.ID)
+	}
+	first, next, err := s.CustomerAppointments(ctx, seed.CustomerJane, nil, 2)
+	if err != nil || len(first) != 2 || next == nil || first[0].ID != want[0] || first[1].ID != want[1] {
+		t.Fatalf("first page = %v, next %v, err %v", first, next, err)
+	}
+	second, next, err := s.CustomerAppointments(ctx, seed.CustomerJane, next, 2)
+	if err != nil || len(second) != 1 || next != nil || second[0].ID != want[2] {
+		t.Errorf("second page = %v, next %v, err %v", second, next, err)
+	}
 }

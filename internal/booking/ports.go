@@ -2,6 +2,7 @@ package booking
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -28,6 +29,10 @@ type Store interface {
 	// ListAppointments returns the appointments matching f, ordered by start
 	// time, then technician name.
 	ListAppointments(ctx context.Context, f AppointmentFilter) ([]domain.Appointment, error)
+	// ListCustomerAppointments returns up to limit of the customer's
+	// appointments after the cursor (nil: from the start), ordered by start
+	// time, then ID.
+	ListCustomerAppointments(ctx context.Context, customerID uuid.UUID, after *AppointmentCursor, limit int) ([]domain.Appointment, error)
 	// Reference data, ordered by name (vehicles by make and model).
 	ListDealerships(ctx context.Context) ([]domain.Dealership, error)
 	ListServiceTypes(ctx context.Context) ([]domain.ServiceType, error)
@@ -68,9 +73,16 @@ type ReserveRequest struct {
 // AppointmentFilter selects appointments. Zero fields do not filter.
 type AppointmentFilter struct {
 	DealershipID uuid.UUID
-	CustomerID   uuid.UUID
 	Overlapping  domain.Interval // appointments whose slot overlaps this window
 	Status       string          // domain.StatusConfirmed or domain.StatusCancelled
+}
+
+// AppointmentCursor is a position in a list ordered by (start time, ID): the
+// last item of the previous page. Keyset paging stays fast however long the
+// list grows, unlike offsets.
+type AppointmentCursor struct {
+	Start time.Time
+	ID    uuid.UUID
 }
 
 // Metrics is the narrow observability port the service reports into.

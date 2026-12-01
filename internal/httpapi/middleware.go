@@ -37,14 +37,26 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w}
 
 		defer func() {
-			if p := recover(); p != nil {
+			p := recover()
+			// A response that already started, or a handler that asked to
+			// abort, cannot be turned into a clean 500: net/http must drop the
+			// connection, so the client sees a broken response, not a
+			// truncated one under a 200.
+			abort := p != nil && (rec.wrote || p == http.ErrAbortHandler)
+			switch {
+			case p == nil:
+			case p == http.ErrAbortHandler:
+			case abort:
+				s.log.ErrorContext(ctx, "panic after the response started", "panic", p)
+			default:
 				s.log.ErrorContext(ctx, "panic", "panic", p)
-				if !rec.wrote {
-					s.writeProblem(rec, r, http.StatusInternalServerError, "internal",
-						"An unexpected error occurred. Quote the request_id when you report it.", nil)
-				}
+				s.writeProblem(rec, r, http.StatusInternalServerError, "internal",
+					"An unexpected error occurred. Quote the request_id when you report it.", nil)
 			}
 			s.observe(r, rec.statusCode(), time.Since(start))
+			if abort {
+				panic(http.ErrAbortHandler)
+			}
 		}()
 		next.ServeHTTP(rec, r)
 	})

@@ -28,11 +28,19 @@ Successful responses are the resource itself (no envelope); clients check the HT
 
 ## `invalid_json`
 
-**400.** The body is not a JSON object with the documented fields (malformed JSON, an unknown field, or an empty body). Fix the body; `detail` says what the parser found.
+**400.** The body is not a JSON object with the documented fields (malformed JSON, an unknown field, an empty body, or data after the object). Fix the body; `detail` says what the parser found.
+
+## `unsupported_media_type`
+
+**415.** The request has a body that is not `Content-Type: application/json`. Send JSON with that header. (This also stops a page on another website from sending a form-like request without the browser's CORS check.)
+
+## `payload_too_large`
+
+**413.** The body is larger than 16 KB. A booking is a few hundred bytes.
 
 ## `validation_failed`
 
-**400.** The request is well-formed JSON but some inputs are invalid: a value that is not a UUID, a start time that is not RFC 3339 or not a whole minute, a bad date, or an `Idempotency-Key` longer than 128 characters. `errors` lists every invalid input at once.
+**400.** The request is well-formed JSON but some inputs are invalid: a value that is not a UUID, a start time that is not RFC 3339 or not a whole minute, a bad date, or an `Idempotency-Key` that is not 1 to 128 visible ASCII characters. `errors` lists every invalid input at once.
 
 ## `not_found`
 
@@ -69,6 +77,14 @@ Successful responses are the resource itself (no envelope); clients check the HT
 ## `idempotency_key_reused`
 
 **422.** This `Idempotency-Key` was already used by the same customer for a different request. A retry must send exactly the same body; a new booking needs a new key.
+
+## `appointment_started`
+
+**422.** The appointment has already started (or finished), so it can no longer be cancelled: the day's record must stay as it happened.
+
+## `service_not_offered`
+
+**422.** No technician at this dealership has the skill this service needs, so it can never be booked here. Unlike `no_capacity`, trying another time will not help; try another dealership. `GET /v1/service-types` shows the skill each service needs.
 
 ## `temporarily_unavailable`
 

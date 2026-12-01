@@ -2,36 +2,41 @@ sequenceDiagram
     participant C as Client
     participant H as HTTP layer
     participant B as Booking service
+    participant S as Store (postgres.Reserve)
     participant DB as PostgreSQL
 
     C->>H: POST /v1/appointments (+ Idempotency-Key)
-    H->>H: validate DTO (UUIDs, RFC 3339, whole minute)
+    H->>H: validate DTO (JSON, UUIDs, RFC 3339, whole minute, key)
     H->>B: Book(cmd)
-    B->>DB: key already used by this customer? replay it
-    B->>DB: load dealership, service type, vehicle (owner check)
-    B->>B: end = start + duration, check opening hours (dealer TZ)
-    B->>B: wait for a writer slot (max 4 per dealership, in memory)
-    B->>DB: BEGIN, pg_advisory_xact_lock(dealership)
-    alt no writer slot within 2 s, or no lock within 2 s more
-        B-->>H: ErrUnavailable (503 + Retry-After)
-    end
-    Note over B,DB: inside the lock: no other booking for this<br/>dealership can commit, so every read is current
-    B->>DB: key used meanwhile by a concurrent retry?
+    B->>S: key already used by this customer?
+    S->>DB: SELECT by (customer_id, idempotency_key)
     alt yes
         B-->>H: replay the original appointment (201)
     end
-    B->>DB: read technicians + bays at dealership,<br/>with confirmed slots overlapping [start,end)
-    B->>B: PickResources (first free qualified technician, first free bay)
-    alt nothing free
-        B->>DB: ROLLBACK
-        B-->>H: ErrNoCapacity (409)
+    B->>S: load dealership, service type, vehicle (owner check)
+    B->>B: end = start + duration, check opening hours (dealer TZ)
+    B->>S: Reserve(slot, pick)
+    S->>S: wait for a writer slot (max 4 per dealership, in memory)
+    S->>DB: BEGIN, pg_advisory_xact_lock(dealership)
+    alt no writer slot within 2 s, or no lock within 2 s more
+        S-->>B: ErrUnavailable
+        B-->>H: 503 + Retry-After
     end
-    B->>DB: INSERT appointment (status confirmed)
+    Note over S,DB: inside the lock: no other booking for this<br/>dealership can commit, so every read is current
+    S->>DB: key used meanwhile by a concurrent retry?
+    S->>DB: read technicians + bays with confirmed slots overlapping [start,end)
+    S->>B: pick(capacity)
+    B->>B: PickResources (first free qualified technician, first free bay)
+    alt no technician has the skill / nothing free
+        B-->>S: ErrServiceNotOffered (422) / ErrNoCapacity (409)
+        S->>DB: ROLLBACK
+    end
+    S->>DB: INSERT appointment (status confirmed)
     alt same vehicle already booked (23P01 no_vehicle_overlap)
-        DB-->>B: ROLLBACK
-        B-->>H: ErrVehicleAlreadyBooked (409)
+        DB-->>S: ROLLBACK
+        S-->>B: VehicleBookedError (409, names the blocking appointment)
     else ok
-        B->>DB: COMMIT (releases lock)
+        S->>DB: COMMIT (releases lock)
     end
     B-->>H: Appointment
-    H-->>C: 201 Created
+    H-->>C: 201 Created + Location

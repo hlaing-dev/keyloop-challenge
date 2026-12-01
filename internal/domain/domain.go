@@ -24,6 +24,8 @@ var (
 	ErrAlreadyCancelled     = errors.New("appointment is already cancelled")
 	ErrIdempotencyMismatch  = errors.New("idempotency key was already used with a different request")
 	ErrDuplicateIdempotency = errors.New("idempotency key already exists")
+	ErrAppointmentStarted   = errors.New("the appointment has already started, so it can no longer be cancelled")
+	ErrServiceNotOffered    = errors.New("no technician at this dealership has the skill this service needs")
 )
 
 // Typed errors carry the details a client needs to act. Each matches its
@@ -184,6 +186,17 @@ type Capacity struct {
 type Allocation struct {
 	Technician Resource
 	Bay        Resource
+}
+
+// Offers reports whether any technician here has the skill at all. When none
+// has, a booking can never succeed (unlike "all qualified technicians busy").
+func (c Capacity) Offers(skill string) bool {
+	for _, t := range c.Technicians {
+		if t.QualifiedFor(skill) {
+			return true
+		}
+	}
+	return false
 }
 
 // PickResources chooses the first qualified technician and the first bay that

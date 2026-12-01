@@ -26,7 +26,9 @@ func NewMetrics() *Metrics {
 		}, []string{"route", "method", "status"}),
 		latency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "http_request_duration_seconds", Help: "HTTP request latency by route.",
-			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5},
+			// Up to 10 s: overload answers (writer slot, lock and statement
+			// timeouts, the 8 s request deadline) must stay visible.
+			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
 		}, []string{"route"}),
 		bookings: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "bookings_total", Help: "Booking attempts by outcome.",

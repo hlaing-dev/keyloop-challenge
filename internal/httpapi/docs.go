@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/hlaing-dev/keyloop-challenge/api"
 )
@@ -35,18 +36,25 @@ const docsPage = `<!doctype html>
 `
 
 // Kept out of the page so the Content-Security-Policy needs no inline script.
-// The contract's first server is http://localhost:{port}; here its default
-// port becomes the port serving this page, so "Try it
-// out" always calls this API, whatever API_PORT is.
-const docsInit = `window.ui = SwaggerUIBundle({ dom_id: "#swagger-ui", deepLinking: true });
+// The contract's first server is http://localhost:{port} with a port variable;
+// here the whole entry becomes the origin this page was loaded from (any host,
+// any port), so "Try it out" always calls this API and no stale port shows.
+const docsServerEntry = "url: http://localhost:{port}\n" +
+	"    description: Local API started with make run (8080 by default; use the port you set with API_PORT)\n" +
+	"    variables:\n" +
+	"      port:\n" +
+	"        default: '8080'"
+
+var docsInit = `window.ui = SwaggerUIBundle({ dom_id: "#swagger-ui", deepLinking: true });
 fetch("/openapi.yaml").then(function (r) { return r.text(); }).then(function (spec) {
-  var port = location.port || (location.protocol === "https:" ? "443" : "80");
-  window.ui.specActions.updateSpec(spec.replace(/default: '\d+'/, "default: '" + port + "'"));
+  window.ui.specActions.updateSpec(spec.replace(` + strconv.Quote(docsServerEntry) + `,
+    "url: " + location.origin + "\n    description: This API (the server that serves these docs)"));
 });
 `
 
-const docsCSP = "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; " +
-	"style-src https://cdn.jsdelivr.net 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
+// Scripts and styles only from the pinned Swagger UI folder, not all of the CDN.
+const docsCSP = "default-src 'none'; script-src 'self' " + swaggerUI + "; " +
+	"style-src " + swaggerUI + " 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
 	"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 func (s *Server) docs(w http.ResponseWriter, _ *http.Request) {

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -66,18 +66,17 @@ func TestDocsPage(t *testing.T) {
 	}
 }
 
-// /docs rewrites the default server port to its own; the regex it uses must
-// match the contract exactly once, or "Try it out" would call another port.
-func TestDocsPortRewriteMatchesTheContract(t *testing.T) {
-	m := regexp.MustCompile(`spec\.replace\(/(.+?)/,`).FindStringSubmatch(docsInit)
-	if m == nil {
-		t.Fatal("docs init script has no spec.replace(/…/) call")
-	}
+// /docs points the first server at its own origin; the text it replaces must
+// appear exactly once in the contract, or "Try it out" would call elsewhere.
+func TestDocsServerRewriteMatchesTheContract(t *testing.T) {
 	spec, err := os.ReadFile("../../api/openapi.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(regexp.MustCompile(m[1]).FindAllIndex(spec, -1)); n != 1 {
-		t.Errorf("the docs regex %q matches %d times in api/openapi.yaml, want exactly 1", m[1], n)
+	if n := strings.Count(string(spec), docsServerEntry); n != 1 {
+		t.Errorf("%q appears %d times in api/openapi.yaml, want exactly 1", docsServerEntry, n)
+	}
+	if !strings.Contains(docsInit, strconv.Quote(docsServerEntry)) || !strings.Contains(docsInit, "location.origin") {
+		t.Error("the docs script must replace the server URL with location.origin")
 	}
 }

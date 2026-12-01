@@ -193,22 +193,22 @@ func SeedDemoData(ctx context.Context, pool *pgxpool.Pool) error {
 	return err
 }
 
-// mapReadError translates read errors: no rows becomes domain.ErrNotFound and
-// a statement timeout becomes domain.ErrUnavailable, so the client gets a 503
-// it can retry instead of a 500.
+// mapReadError translates errors of reads and of the single-row cancel
+// update: no rows becomes domain.ErrNotFound; a statement or lock timeout, or
+// a deadlock, becomes domain.ErrUnavailable, so the client gets a 503 it can
+// retry instead of a 500.
 func mapReadError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.ErrNotFound
 	}
-	if isQueryCanceled(err) {
-		return domain.ErrUnavailable
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case sqlStateQueryCanceled, sqlStateLockNotAvailable, sqlStateDeadlock:
+			return domain.ErrUnavailable
+		}
 	}
 	return err
-}
-
-func isQueryCanceled(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == sqlStateQueryCanceled
 }
 
 const selectDealership = `
@@ -216,6 +216,22 @@ const selectDealership = `
 	       (EXTRACT(HOUR FROM opens_at) * 60 + EXTRACT(MINUTE FROM opens_at))::int,
 	       (EXTRACT(HOUR FROM closes_at) * 60 + EXTRACT(MINUTE FROM closes_at))::int
 	FROM dealership`
+
+// locations caches time zones by name: time.LoadLocation reads and parses
+// the zone data each time, and every dealership row needs one.
+var locations sync.Map // string -> *time.Location
+
+func location(name string) (*time.Location, error) {
+	if loc, ok := locations.Load(name); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	locations.Store(name, loc)
+	return loc, nil
+}
 
 func scanDealership(row pgx.Row) (domain.Dealership, error) {
 	var (
@@ -226,7 +242,7 @@ func scanDealership(row pgx.Row) (domain.Dealership, error) {
 	if err := row.Scan(&d.ID, &d.Name, &tz, &opens, &closes); err != nil {
 		return d, err
 	}
-	loc, err := time.LoadLocation(tz)
+	loc, err := location(tz)
 	if err != nil {
 		return d, fmt.Errorf("dealership %s has invalid timezone %q: %w", d.ID, tz, err)
 	}
@@ -579,9 +595,6 @@ func (s *Store) ListAppointments(ctx context.Context, f booking.AppointmentFilte
 	if f.DealershipID != uuid.Nil {
 		where = append(where, "a.dealership_id = "+param(f.DealershipID))
 	}
-	if f.CustomerID != uuid.Nil {
-		where = append(where, "a.customer_id = "+param(f.CustomerID))
-	}
 	if f.Status != "" {
 		where = append(where, "a.status = "+param(f.Status))
 	}
@@ -593,6 +606,32 @@ func (s *Store) ListAppointments(ctx context.Context, f booking.AppointmentFilte
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
 	rows, err := s.pool.Query(ctx, query+" ORDER BY lower(a.slot), t.name, a.id", args...)
+	if err != nil {
+		return nil, mapReadError(err)
+	}
+	defer rows.Close()
+	out := []domain.Appointment{}
+	for rows.Next() {
+		a, err := scanAppointment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, mapReadError(rows.Err())
+}
+
+// ListCustomerAppointments implements booking.Store. Keyset paging on
+// (start, id), served by the index in migration 006.
+func (s *Store) ListCustomerAppointments(ctx context.Context, customerID uuid.UUID, after *booking.AppointmentCursor, limit int) ([]domain.Appointment, error) {
+	query := fmt.Sprintf(selectAppointment, "appointment") + ` WHERE a.customer_id = $1`
+	args := []any{customerID}
+	if after != nil {
+		query += ` AND (lower(a.slot), a.id) > ($2, $3)`
+		args = append(args, after.Start, after.ID)
+	}
+	args = append(args, limit)
+	rows, err := s.pool.Query(ctx, query+fmt.Sprintf(` ORDER BY lower(a.slot), a.id LIMIT $%d`, len(args)), args...)
 	if err != nil {
 		return nil, mapReadError(err)
 	}

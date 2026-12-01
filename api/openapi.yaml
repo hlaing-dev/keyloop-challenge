@@ -130,12 +130,24 @@ paths:
     get:
       tags: [schedules]
       summary: A customer's appointments
-      description: All of the customer's appointments, any status, ordered by start time.
+      description: |
+        The customer's appointments, any status, ordered by start time, one
+        page at a time. Pass next_cursor from a page as cursor to get the next
+        one; the last page has no next_cursor.
       parameters:
         - $ref: '#/components/parameters/CustomerId'
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: The next_cursor value of the previous page (opaque).
+          schema: { type: string }
       responses:
         '200':
-          description: The customer's appointments
+          description: One page of the customer's appointments
           content:
             application/json:
               schema:
@@ -145,6 +157,7 @@ paths:
                   appointments:
                     type: array
                     items: { $ref: '#/components/schemas/Appointment' }
+                  next_cursor: { type: string, description: Absent on the last page. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -195,7 +208,7 @@ paths:
         - name: Idempotency-Key
           in: header
           required: false
-          description: Client-generated key (max 128 chars), scoped per customer. A repeat with the same body returns the original appointment, even if the slot has filled up since.
+          description: Client-generated key (1 to 128 visible ASCII characters), scoped per customer. A repeat with the same body returns the original appointment, even if the slot has filled up since.
           schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
@@ -225,7 +238,17 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '422':
-          description: 'Business rule violated: outside_opening_hours, start_in_past, vehicle_not_owned_by_customer, idempotency_key_reused'
+          description: 'Business rule violated: outside_opening_hours, start_in_past, vehicle_not_owned_by_customer, idempotency_key_reused, service_not_offered (no technician at this dealership has the skill)'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '413':
+          description: 'payload_too_large: body over 16 KB'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '415':
+          description: 'unsupported_media_type: the body must be application/json'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -271,6 +294,11 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: already_cancelled
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: 'appointment_started: the appointment has already started, so it can no longer be cancelled'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -456,7 +484,8 @@ components:
           description: Stable machine-readable code; clients switch on this.
           enum: [invalid_json, validation_failed, not_found, method_not_allowed, no_capacity, already_cancelled,
                  vehicle_already_booked, outside_opening_hours, start_in_past, vehicle_not_owned_by_customer,
-                 idempotency_key_reused, temporarily_unavailable, not_ready, internal]
+                 idempotency_key_reused, appointment_started, service_not_offered, unsupported_media_type,
+                 payload_too_large, temporarily_unavailable, not_ready, internal]
         errors:
           type: array
           description: validation_failed only. One entry per invalid input.

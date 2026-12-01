@@ -36,6 +36,8 @@ type problem struct {
 
 var titles = map[string]string{
 	"invalid_json":                  "Invalid JSON body",
+	"unsupported_media_type":        "Unsupported media type",
+	"payload_too_large":             "Payload too large",
 	"validation_failed":             "Invalid request",
 	"not_found":                     "Not found",
 	"method_not_allowed":            "Method not allowed",
@@ -46,6 +48,8 @@ var titles = map[string]string{
 	"start_in_past":                 "Start time in the past",
 	"vehicle_not_owned_by_customer": "Vehicle not owned by customer",
 	"idempotency_key_reused":        "Idempotency key reused",
+	"appointment_started":           "Appointment already started",
+	"service_not_offered":           "Service not offered here",
 	"temporarily_unavailable":       "Temporarily unavailable",
 	"not_ready":                     "Not ready",
 	"internal":                      "Internal error",
@@ -67,6 +71,8 @@ var domainErrors = []struct {
 	{domain.ErrStartInPast, http.StatusUnprocessableEntity, "start_in_past"},
 	{domain.ErrVehicleNotOwned, http.StatusUnprocessableEntity, "vehicle_not_owned_by_customer"},
 	{domain.ErrIdempotencyMismatch, http.StatusUnprocessableEntity, "idempotency_key_reused"},
+	{domain.ErrAppointmentStarted, http.StatusUnprocessableEntity, "appointment_started"},
+	{domain.ErrServiceNotOffered, http.StatusUnprocessableEntity, "service_not_offered"},
 }
 
 // statusClientClosedRequest is the de-facto status (from nginx) for a client

@@ -32,13 +32,27 @@ func (s *Service) CustomerVehicles(ctx context.Context, customerID uuid.UUID) ([
 	return s.store.ListVehicles(ctx, customerID)
 }
 
-// CustomerAppointments lists a customer's appointments, all statuses, by
-// start time.
-func (s *Service) CustomerAppointments(ctx context.Context, customerID uuid.UUID) ([]domain.Appointment, error) {
+// MaxPageSize bounds a page of a customer's appointments.
+const MaxPageSize = 100
+
+// CustomerAppointments returns one page of a customer's appointments, all
+// statuses, by start time. next is the cursor for the following page, nil on
+// the last page.
+func (s *Service) CustomerAppointments(ctx context.Context, customerID uuid.UUID, after *AppointmentCursor, limit int) (page []domain.Appointment, next *AppointmentCursor, err error) {
 	if _, err := s.store.GetCustomer(ctx, customerID); err != nil {
-		return nil, named(err, "customer", customerID)
+		return nil, nil, named(err, "customer", customerID)
 	}
-	return s.store.ListAppointments(ctx, AppointmentFilter{CustomerID: customerID})
+	limit = min(max(limit, 1), MaxPageSize)
+	page, err = s.store.ListCustomerAppointments(ctx, customerID, after, limit+1) // one extra says whether more exist
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(page) > limit {
+		page = page[:limit]
+		last := page[limit-1]
+		next = &AppointmentCursor{Start: last.Slot.Start, ID: last.ID}
+	}
+	return page, next, nil
 }
 
 // DaySchedule is one dealership's appointments on a local calendar date.

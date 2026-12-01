@@ -38,5 +38,7 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Vulnerability scan (SCA)
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
-      - name: Container image builds
-        run: docker build -t scheduler:ci .
+      - name: End-to-end walkthrough (Docker Compose stack + scripts/smoke.sh, every status checked)
+        run: |
+          docker compose up --build -d --wait
+          ./scripts/smoke.sh

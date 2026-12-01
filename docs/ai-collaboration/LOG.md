@@ -1,6 +1,6 @@
 # AI Collaboration Log
 
-How I directed the AI agent (Claude Code) on this project and how I checked its work, in the order it happened. The first six commits were reorganised into logical layers after the initial build, which is why they share one timestamp; later commits follow the order of the work. This log, not the commit timestamps, records the order of events.
+How I directed the AI agent (Claude Code) on this project and how I checked its work, in the order it happened. The first five commits were reorganised into logical layers after the initial build, which is why they share one timestamp; later commits follow the order of the work (the read endpoints' code and their docs were also committed as two commits a moment apart). This log, not the commit timestamps, records the order of events.
 
 Format: **What I asked or decided** -> **What came back** -> **What I changed** -> **How I verified**.
 
@@ -14,7 +14,7 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 ## Requirements and design
 
 - **Asked:** list every ambiguous requirement with a proposed assumption, before any design.
-- **Came back:** nine assumptions, A1 to A9 (A10 to A12 were added later from review findings) (skills-based qualification, any bay fits any job, opening hours without rosters, half-open intervals, UTC storage with dealership time zones, system chooses the resources, and others).
+- **Came back:** nine assumptions, A1 to A9: skills-based qualification, any bay fits any job, opening hours without rosters, half-open intervals, UTC storage with dealership time zones, the system chooses the resources, and others. A10 and A11 came later from review findings, A12 and A13 from my own passes over the HTTP layer and the cancel rules.
 - **Decided:** I reviewed the list and kept it as section 2 of the design document.
 - **Asked:** the design document: architecture, components, data flow, technology choices, observability. And a comparison of ways to prevent double booking: application check, `SELECT ... FOR UPDATE`, `SERIALIZABLE`, exclusion constraints.
 - **Decided:** exclusion constraints with bounded optimistic retries (later replaced by reading inside a per-dealership lock, see below); idempotency keys on booking; a cancel endpoint so capacity can be released. Rosters, notifications and a UI stay out of scope.
@@ -96,9 +96,9 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
   - Test-only code moved out of production packages; the PostgreSQL tests refuse a database whose name does not end in `_test`, and show as skipped without one; added a spring-forward DST test.
 - **My own comments were wrong:** two of my code comments claimed a cross-dealership deadlock on one vehicle could happen. It cannot: each transaction makes one insert under one lock, so there is no lock cycle. I corrected the comments and the design document.
 - **Where I disagreed:** it suggested dropping `appointment_vehicle_idx` as redundant. I kept it: the GiST index only covers confirmed rows, and the foreign key check needs all rows.
-- **Verified:** full suite against PostgreSQL with `-race`, concurrency tests repeated 10 times, staticcheck and govulncheck clean, demo script and the live race re-run on a fresh Docker stack. Coverage 89.7% of statements in `internal/...`, including PostgreSQL.
+- **Verified:** full suite against PostgreSQL with `-race`, concurrency tests repeated 10 times, staticcheck and govulncheck clean, demo script and the live race re-run on a fresh Docker stack. Coverage at that point: 89.7% of statements in `internal/...`, including PostgreSQL.
 
-## API responses: from working to production-grade
+## API responses: RFC 9457 problem details and one representation
 
 - **What I noticed:** watching the demo output, the error responses looked home-made (`{"error":{"code","message"}}`), the same booking returned `created_at` with nanoseconds when created and microseconds when read, and a client needed extra calls to show a booking (no service name, no time zone).
 - **Decided:** keep success responses as the bare resource (as Stripe, GitHub and Google do) and move errors to the public standard, RFC 9457 Problem Details, done properly: `type` links to real documentation (`docs/errors.md`), `detail` describes this occurrence, a stable `code`, the `request_id`, and JSON Pointers for validation errors. One representation of an appointment for create, read and cancel.
@@ -113,8 +113,25 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Verified:** tests at service, HTTP and real-PostgreSQL level. A Los Angeles test books 17:00 on Monday (01:00 Tuesday in UTC) and expects it on Monday's schedule only; switching the code to the UTC day makes it fail. The demo now discovers every ID through the API and ends with the day schedule.
 - **Then:** testing the contract in an external Swagger page failed (wrong port, and the browser blocked the cross-origin call). Rather than open CORS to every site, the API now serves its own `/docs` (Swagger UI pinned with integrity hashes, strict Content-Security-Policy) and `/openapi.yaml`, so "Try it out" works on any port. A test fails if a route is missing from the contract; removing one path from the spec made it fail.
 - **Then, again:** the editor's own Swagger preview (on another local port) still failed: the first server was `/`, which there means the preview itself, and the browser blocked the cross-origin call. Fix: the first server is `http://localhost:{port}` (so a tool can point at any port; `/docs` fills in its own), and CORS is allowed only for configured origins (`CORS_ALLOWED_ORIGINS`; docker-compose lists localhost only; never `*`). Checked in a browser from another origin, including a POST with its preflight. A test runs the page's port-rewrite regex against the real contract: my first version had a double backslash that would never have matched, and the test fails on it.
-- **How the change was delivered:** on a feature branch and merged through a pull request after CI, as for the API response change before it.
+- **How the changes were delivered:** each on its own feature branch; after CI passed on the branch, `main` was fast-forwarded to it (no pull request was opened).
+
+## Final reviews before submission
+
+- **Asked:** two fresh sessions, given only the committed repository (and the brief), reviewed it independently: one as a staff-level Go reviewer, one as a hiring panel scoring the brief's four criteria. A third checked the video script against the brief and the repository.
+- **Verdicts:** "reads as senior backend work… no must-fix bugs" and "invite to the final interview". Both pointed at the edges, not the core.
+- **Found and fixed, each with a test:**
+  - A non-ASCII `Idempotency-Key` reached PostgreSQL and became a 500; keys are now 1 to 128 visible ASCII characters (400 otherwise).
+  - A cancel blocked by a row lock or a deadlock became a 500; it is now a retryable 503, like every other write.
+  - An appointment that had already started could be cancelled; that is now `422 appointment_started` (assumption A13).
+  - A service no technician at the dealership can do was `409 no_capacity` ("try later"); it is now `422 service_not_offered`.
+  - A customer's appointment list had no limit; it is now paged with an opaque cursor on (start, id), served by an index (migration 006).
+  - Request bodies: wrong content type is 415 (this also stops a page on another site sending a booking as `text/plain` without a CORS preflight), over 16 KB is 413, data after the JSON object is 400.
+  - A panic after the response had started returned a truncated 200; the connection is now aborted.
+  - `/docs` only rewrote the port, so it failed when opened as `127.0.0.1`; it now points at its own origin. The page's Content-Security-Policy is limited to the pinned Swagger UI folder, and CORS responses always vary by origin.
+  - The demo script checked no statuses; it now fails on any unexpected status, can run on any Monday (`DATE=`), and CI runs it on the Docker stack. Running it on another Monday exposed a fixed idempotency key in the script itself, now derived from the date.
+  - **My own log was wrong:** it said the last changes were merged through a pull request. They were not; `main` was fast-forwarded after CI passed on each branch. Corrected above. It also miscounted the commits that share one timestamp (five, not six).
+- **Where I disagreed:** the Go reviewer suggested moving `/metrics` to a separate port. Right for production (section 9 of the design says so), not worth the extra moving part for a reviewer running one container. The panel called my agent-setup paragraph unverifiable; I kept the point and made it concrete (which sessions did what).
 
 ## End-to-end verification
 
-- `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: 91.1% of statements in `internal/...` (after the fixes above).
+- `docker compose up --build`, then `scripts/smoke.sh` against the container. The walkthrough now checks every step's status itself and exits with an error on a mismatch, and CI runs it on every push. Coverage with PostgreSQL: 91.1% of statements in `internal/...`.
