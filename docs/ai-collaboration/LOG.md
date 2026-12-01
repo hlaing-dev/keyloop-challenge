@@ -105,6 +105,14 @@ Format: **What I asked or decided** -> **What came back** -> **What I changed** 
 - **Fix:** typed domain errors carry the specifics (which entity is missing, which slot is full, which appointment blocks the vehicle); `created_at` is rounded to whole seconds before it is stored; the demo script now prints real HTTP exchanges instead of trimmed fields.
 - **Verified:** a test compares the booking response and a later read byte for byte; a real-PostgreSQL test with a nanosecond clock fails if the rounding is removed (the first version of that test used a clock at exactly midnight and could not catch it, so I changed it); a test fails if any error code lacks a section in `docs/errors.md`.
 
+## From a booking engine to a usable scheduler
+
+- **What I noticed:** trying the API as a client, I could not find a dealership ID without reading the seed data, and a service desk could not see its day. The booking engine was strong, but the brief asks to replace manual booking systems, and that needs a way in and a way to see the diary.
+- **Decided:** five read-only endpoints: dealerships, service types, a customer's vehicles, the dealership's day schedule and the customer's appointments. No create or update for master data (it belongs to the CRM or DMS, assumption A7), no half-built authentication, and no pagination for a single dealership's day (tens of bookings).
+- **Design points:** the day is the dealership's own calendar day (local midnight to midnight, 23 or 25 hours on clock-change days), not the UTC day; lists are wrapped in named fields; the schedule query is served by a new GiST index on `(dealership_id, slot)`; the `WHERE` clause is built only from fixed fragments with numbered parameters.
+- **Verified:** tests at service, HTTP and real-PostgreSQL level. A Los Angeles test books 17:00 on Monday (01:00 Tuesday in UTC) and expects it on Monday's schedule only; switching the code to the UTC day makes it fail. The demo now discovers every ID through the API and ends with the day schedule.
+- **How the change was delivered:** on a feature branch and merged through a pull request after CI, as for the API response change before it.
+
 ## End-to-end verification
 
 - `docker compose up --build`, then `scripts/smoke.sh` against the container: every step returned the expected status and allocation. Coverage with PostgreSQL: 91.1% of statements in `internal/...` (after the fixes above).

@@ -34,7 +34,7 @@ Demo IDs are in [`migrations/demo/seed.sql`](migrations/demo/seed.sql) and [`int
 make test               # unit tests: domain rules, booking service, HTTP layer (no Docker needed;
                         # the race detector needs a C compiler on Linux, e.g. gcc)
 make test-integration   # all of the above + real PostgreSQL tests (starts the db container)
-make cover              # coverage with Postgres (currently 91.1% of internal/...)
+make cover              # coverage with Postgres (currently 90.7% of internal/...)
 make lint               # go vet + gofmt
 ```
 
@@ -43,7 +43,7 @@ What the tests cover:
 | Layer | File | Highlights |
 |---|---|---|
 | Domain (pure) | `internal/domain/domain_test.go` | Half-open interval overlap table, opening hours across both DST changes and across a UTC date boundary, resource picking (technician bottleneck, bay bottleneck, unqualified staff), availability grid. |
-| Booking service | `internal/booking/service_test.go` | Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, the same vehicle cannot be booked into overlapping slots, a write conflict is reported as `503` (never as `no_capacity`) and not retried in the server, idempotency replay and misuse, keys scoped per customer, concurrent retries get the original booking even when it took the last free pair, 20 concurrent requests (one car each) produce exactly 2 bookings, a 25-request burst at a 10-technician, 10-bay dealership produces exactly 10. |
+| Booking service | `internal/booking/service_test.go` | Reference data sorted by name; the day schedule follows the dealership's own day (a Los Angeles booking at 17:00 Monday is on Monday, although it is Tuesday in UTC), filters by status and orders by start time; an unknown customer is a 404, not an empty list. Allocation order, back-to-back reuse, all validation errors, cancel frees capacity, the same vehicle cannot be booked into overlapping slots, a write conflict is reported as `503` (never as `no_capacity`) and not retried in the server, idempotency replay and misuse, keys scoped per customer, concurrent retries get the original booking even when it took the last free pair, 20 concurrent requests (one car each) produce exactly 2 bookings, a 25-request burst at a 10-technician, 10-bay dealership produces exactly 10. |
 | HTTP | `internal/httpapi/*_test.go` | Request validation in the DTOs (every bad input reported at once, with a pointer to it; whole-minute start times), RFC 9457 problem responses (content type, documented `type`, specific `detail`, `request_id`; every code has a section in `docs/errors.md`), booking and reading return byte-for-byte the same body, a vehicle clash names the blocking appointment, full book/get/cancel flow, every error code and status, JSON 404/405 for unknown routes and methods, `Idempotency-Key` and `Idempotent-Replayed`, request ID echo and sanitising, panic recovery (including after the response started), client disconnects not counted as 500s, `/readyz`, Prometheus counters. The handlers depend on a small `BookingService` interface, so a fake service can be plugged in. |
 | PostgreSQL | `internal/store/postgres/postgres_test.go` | Migrations idempotent, seed matches the in-memory fixture, exclusion constraints (technician, bay, vehicle, back-to-back, cancelled rows ignored), **25 concurrent bookings through the real DB confirm exactly 2 with zero overlapping rows**, **a 25-request burst at a dealership with 10 technicians and 10 bays confirms exactly 10 (no request is refused while a pair is free)**, 10 concurrent requests for the same car confirm exactly 1, concurrent same-key requests create one appointment (also when only one pair is free), technician and bay must belong to the booking's dealership, lock and statement timeouts become `503` on reads and writes, a stuck dealership holds at most its writer limit of pool connections while others book normally, start-up survives another replica migrating for longer than the request lock timeout. Each concurrency, timeout and idempotency test was checked by breaking the code on purpose and seeing it fail. |
 
@@ -51,13 +51,22 @@ Postgres tests run only when `TEST_DATABASE_URL` is set (they show as skipped ot
 
 ## API at a glance
 
+The journey a client app or a service desk follows: pick a dealership, a service and the customer's car, see the free times, book, then see it on the day's schedule.
+
 | Method and path | Purpose |
 |---|---|
+| `GET /v1/dealerships` | Dealerships with time zone and opening hours |
+| `GET /v1/service-types` | Services with duration and the skill a technician needs |
+| `GET /v1/customers/{id}/vehicles` | The customer's cars |
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | Bookable start times (30-minute grid) for that local date |
 | `POST /v1/appointments` | Book. `201` with the assigned technician and bay, `409 no_capacity` or `409 vehicle_already_booked`, `422` rule violations, `503 temporarily_unavailable` (retry after a second). Optional `Idempotency-Key` header, scoped per customer. Start times are whole minutes. |
 | `GET /v1/appointments/{id}` | Read a booking. Booking, reading and cancelling return exactly the same representation. |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources (`status` becomes `cancelled`) |
+| `GET /v1/dealerships/{id}/appointments?date=YYYY-MM-DD[&status=]` | The service desk's day: every appointment on that local date, in start order |
+| `GET /v1/customers/{id}/appointments` | The customer's bookings |
 | `GET /healthz`, `/readyz`, `/metrics` | Liveness, readiness (DB ping), Prometheus |
+
+Customers and vehicles are created by the systems that own them (a CRM or DMS, assumption A7), so this API reads them but does not create them. Customer IDs would come from authentication in production.
 
 Example:
 

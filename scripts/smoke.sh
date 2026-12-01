@@ -7,13 +7,10 @@ set -euo pipefail
 
 API=${API:-http://localhost:8080}
 DATE=2030-01-07 # a Monday; London is on GMT in January, so local time == UTC
-DEALER=d1000000-0000-0000-0000-000000000001
+# The customers are the seeded demo customers. In production their IDs come
+# from authentication; everything else below is discovered through the API.
 JANE=c1000000-0000-0000-0000-000000000001
-JANE_CAR=f1000000-0000-0000-0000-000000000001
 TOM=c1000000-0000-0000-0000-000000000002
-TOM_CAR=f1000000-0000-0000-0000-000000000002
-OIL=a1000000-0000-0000-0000-000000000001 # 60 min, general
-TYRES=a1000000-0000-0000-0000-000000000004 # 45 min, tyres (only Alice)
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -43,6 +40,20 @@ step "Health"
 # The container is up before migrations finish, so wait (up to 30 s) for readiness.
 for _ in $(seq 30); do curl -sf "$API/readyz" >/dev/null && break; sleep 1; done
 curl -sf "$API/readyz" || { echo "API not reachable at $API (start it with: make run)"; exit 1; }; echo
+
+step "Which dealerships can I book at?"
+request GET /v1/dealerships
+DEALER=$(jq -r '.dealerships[0].id' <<<"$BODY")
+
+step "Which services do they offer?"
+request GET /v1/service-types
+OIL=$(jq -r '.service_types[] | select(.name == "Oil change") | .id' <<<"$BODY")
+TYRES=$(jq -r '.service_types[] | select(.name == "Tyre replacement") | .id' <<<"$BODY")
+
+step "Jane's cars"
+request GET "/v1/customers/$JANE/vehicles"
+JANE_CAR=$(jq -r '.vehicles[0].id' <<<"$BODY")
+TOM_CAR=$(curl -s "$API/v1/customers/$TOM/vehicles" | jq -r '.vehicles[0].id') # Tom's car, fetched quietly
 
 step "Availability for an oil change on $DATE (first 5 of the free start times shown)"
 request GET "/v1/dealerships/$DEALER/availability?service_type_id=$OIL&date=$DATE" "" "" '.available_start_times |= .[:5]'
@@ -84,6 +95,10 @@ request POST "/v1/appointments/$ID2/cancel"
 
 step "Tom's car at 11:00 again -> now 201 (Ben, Bay 2)"
 book $TOM $TOM_CAR $OIL "${DATE}T11:00:00Z"
+
+step "The service desk's day: every appointment at the dealership on $DATE (each shown as time, service, technician, bay, status)"
+request GET "/v1/dealerships/$DEALER/appointments?date=$DATE" "" "" \
+  '.appointments |= map({start_time, service: .service_type.name, technician: .technician.name, bay: .service_bay.name, status})'
 
 step "Metrics (booking outcomes)"
 curl -s "$API/metrics" | grep '^bookings_total'

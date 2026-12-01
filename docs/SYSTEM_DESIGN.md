@@ -26,7 +26,7 @@ Non-goals (for this challenge): authentication UI, payments, notifications, tech
 | A4 | Intervals are half-open `[start, end)`. A job ending 10:00 does not clash with one starting 10:00. | Standard for back-to-back scheduling; avoids off-by-one clashes. |
 | A5 | All times are stored and returned in UTC (RFC 3339). Each dealership stores an IANA time zone used to evaluate opening hours. | Avoids DST bugs; clients localise for display. |
 | A6 | The client asks for a *time*, not a specific technician or bay. The system picks resources. | Matches "request a service appointment ... at a desired time". |
-| A7 | Customers and vehicles are pre-registered (seeded here); the vehicle must belong to the customer. | Customer/vehicle management is another bounded context (CRM/DMS). |
+| A7 | Customers and vehicles are pre-registered (seeded here) and only read through this API; the vehicle must belong to the customer. Dealerships, technicians, bays and service types are reference data, also read-only here. | Customer, vehicle and master-data management belong to other bounded contexts (CRM, DMS). The scheduler needs to read them so a client can book without knowing IDs in advance. |
 | A8 | Cancelling an appointment frees its resources (status `cancelled`, row kept for audit). | Needed to show that capacity comes back; deleting history is bad practice. |
 | A9 | No auth in the demo. Production would put the API behind an API gateway with OIDC/JWT and dealership-scoped RBAC. | Time-boxed challenge; called out explicitly in section 9. |
 | A10 | A vehicle can have only one confirmed appointment at any instant, across all dealerships. An overlapping request gets `409 vehicle_already_booked`. | A car cannot be in two bays at once. A third exclusion constraint, `no_vehicle_overlap`, enforces it, so it also holds under concurrency. |
@@ -77,12 +77,19 @@ ALTER TABLE appointment ADD CONSTRAINT no_vehicle_overlap
 
 | Method and path | Purpose | Success | Errors |
 |---|---|---|---|
+| `GET /v1/dealerships` | Dealerships with time zone and opening hours. | 200 | |
+| `GET /v1/service-types` | Services with duration and required skill. | 200 | |
+| `GET /v1/customers/{id}/vehicles` | The customer's vehicles. | 200 | 400, 404 |
+| `GET /v1/dealerships/{id}/appointments?date=YYYY-MM-DD[&status=]` | The service desk's day: appointments on that local date (local midnight to midnight, so 23 or 25 hours on clock-change days), ordered by start and technician. Not paginated: tens per day. | 200 | 400, 404 |
+| `GET /v1/customers/{id}/appointments` | The customer's appointments, any status. | 200 | 400, 404 |
 | `GET /v1/dealerships/{id}/availability?service_type_id=&date=YYYY-MM-DD` | List start times on that local date where a qualified technician and a bay are both free (30-minute grid). | 200 | 400, 404 |
 | `POST /v1/appointments` | Book: `{dealership_id, customer_id, vehicle_id, service_type_id, start_time}`. Optional `Idempotency-Key` header (per customer). Whole-minute start times. | 201 + appointment | 400, 404, 409 `no_capacity` or `vehicle_already_booked`, 422 `outside_opening_hours`, 503 `temporarily_unavailable` |
 | `GET /v1/appointments/{id}` | Read a booking. | 200 | 400, 404 |
 | `POST /v1/appointments/{id}/cancel` | Cancel and release resources. | 200 | 400, 404, 409 already cancelled |
 | `GET /healthz`, `GET /readyz` | Liveness, readiness (DB ping). | 200 | 503 |
 | `GET /metrics` | Prometheus metrics. | 200 | |
+
+Reads use the same indexes as the writes: the customer list uses the unique `(customer_id, idempotency_key)` index, and the day schedule a GiST index on `(dealership_id, slot)` (migration 005). Every list is wrapped in a named field (`{"appointments": [...]}`), never a bare array, so fields can be added later without breaking clients.
 
 Response conventions:
 
@@ -111,7 +118,7 @@ Availability (`GET .../availability`) uses the same `PickResources` function, so
 | Choice | Why | Alternative considered |
 |---|---|---|
 | **Go 1.26** | Small static binary, fast cold start, strong concurrency, easy to read. It is my day-to-day language for microservices. | Java/Spring, Node.js. Heavier runtime or weaker typing for this kind of rule-heavy code. |
-| **`net/http` std router** | Go 1.22+ supports method + path patterns; no framework needed for 7 routes. Fewer dependencies is less supply-chain risk. | chi, gin. Fine, but not needed. |
+| **`net/http` std router** | Go 1.22+ supports method + path patterns; no framework needed for 12 routes. Fewer dependencies is less supply-chain risk. | chi, gin. Fine, but not needed. |
 | **PostgreSQL 16** | `tstzrange` + `btree_gist` exclusion constraints solve double booking declaratively. Mature, managed options (RDS/Aurora). | MySQL (no exclusion constraints, would need locking), DynamoDB (conditional writes per time bucket, much more complex). |
 | **pgx v5** | Actively maintained, native PostgreSQL types, exposes SQLSTATE codes and constraint names. | `database/sql` + lib/pq (maintenance mode). |
 | **Embedded SQL migrations** | Schema versioned with code, no extra binary for reviewers. | golang-migrate, Atlas. Would use in production pipelines. |

@@ -10,11 +10,139 @@ info:
 servers:
   - url: http://localhost:8080
 tags:
-  - name: appointments
+  - name: reference data
+    description: What a client needs before it can book.
   - name: availability
+  - name: appointments
+  - name: schedules
+    description: The service desk's day and the customer's bookings.
   - name: operations
 
 paths:
+  /v1/dealerships:
+    get:
+      tags: [reference data]
+      summary: List dealerships
+      description: Every dealership with its time zone and opening hours, ordered by name.
+      responses:
+        '200':
+          description: Dealerships
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dealerships:
+                    type: array
+                    items: { $ref: '#/components/schemas/Dealership' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/service-types:
+    get:
+      tags: [reference data]
+      summary: List service types
+      description: Every bookable service with its duration and the skill a technician needs, ordered by name.
+      responses:
+        '200':
+          description: Service types
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  service_types:
+                    type: array
+                    items: { $ref: '#/components/schemas/ServiceType' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/customers/{id}/vehicles:
+    get:
+      tags: [reference data]
+      summary: List a customer's vehicles
+      parameters:
+        - $ref: '#/components/parameters/CustomerId'
+      responses:
+        '200':
+          description: The customer's vehicles (an empty list if they have none)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  customer_id: { type: string, format: uuid }
+                  vehicles:
+                    type: array
+                    items: { $ref: '#/components/schemas/Vehicle' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/dealerships/{id}/appointments:
+    get:
+      tags: [schedules]
+      summary: The service desk's day
+      description: |
+        Every appointment at the dealership on a calendar date in the
+        dealership's own time zone (midnight to midnight local time), ordered by
+        start time, then technician. Not paginated: one dealership has tens of
+        appointments a day.
+      parameters:
+        - $ref: '#/components/parameters/DealershipId'
+        - name: date
+          in: query
+          required: true
+          description: Calendar date in the dealership's local time zone.
+          schema: { type: string, format: date, example: '2030-01-07' }
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [confirmed, cancelled] }
+      responses:
+        '200':
+          description: The day's appointments (an empty list on a free day)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dealership_id: { type: string, format: uuid }
+                  time_zone: { type: string, example: Europe/London }
+                  date: { type: string, format: date }
+                  appointments:
+                    type: array
+                    items: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /v1/customers/{id}/appointments:
+    get:
+      tags: [schedules]
+      summary: A customer's appointments
+      description: All of the customer's appointments, any status, ordered by start time.
+      parameters:
+        - $ref: '#/components/parameters/CustomerId'
+      responses:
+        '200':
+          description: The customer's appointments
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  customer_id: { type: string, format: uuid }
+                  appointments:
+                    type: array
+                    items: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '500': { $ref: '#/components/responses/Internal' }
+
   /v1/dealerships/{id}/availability:
     get:
       tags: [availability]
@@ -167,6 +295,11 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
+    CustomerId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
     AppointmentId:
       name: id
       in: path
@@ -208,6 +341,31 @@ components:
         vehicle_id: { type: string, format: uuid, description: Must belong to the customer. }
         service_type_id: { type: string, format: uuid }
         start_time: { type: string, format: date-time, description: 'RFC 3339, whole minutes only (no seconds).' }
+
+    Dealership:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Keyloop Motors Bristol }
+        time_zone: { type: string, example: Europe/London }
+        opens_at: { type: string, example: '08:00', description: Local time. }
+        closes_at: { type: string, example: '18:00', description: Local time. }
+
+    ServiceType:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Oil change }
+        duration_minutes: { type: integer, example: 60 }
+        required_skill: { type: string, example: general }
+
+    Vehicle:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        vin: { type: string, example: WVWZZZ1JZXW000001 }
+        make: { type: string, example: Volkswagen }
+        model: { type: string, example: Golf }
 
     Resource:
       type: object
