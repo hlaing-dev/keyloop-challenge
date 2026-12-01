@@ -8,7 +8,10 @@ info:
     service duration. Times are RFC 3339; responses are always UTC.
     Intervals are half-open [start, end): back-to-back bookings do not clash.
 servers:
+  - url: /
+    description: The server this document is served from (use this in /docs)
   - url: http://localhost:8080
+    description: Local, default port of make run
 tags:
   - name: reference data
     description: What a client needs before it can book.
@@ -281,6 +284,24 @@ paths:
       responses:
         '200': { description: Ready }
         '503': { description: Database unreachable }
+  /docs:
+    get:
+      tags: [operations]
+      summary: Interactive API documentation (Swagger UI) for this contract
+      responses:
+        '200': { description: HTML page }
+  /docs/init.js:
+    get:
+      tags: [operations]
+      summary: Start-up script of the documentation page (kept out of the page for its Content-Security-Policy)
+      responses:
+        '200': { description: JavaScript }
+  /openapi.yaml:
+    get:
+      tags: [operations]
+      summary: This contract
+      responses:
+        '200': { description: OpenAPI 3 document (YAML) }
   /metrics:
     get:
       tags: [operations]

@@ -15,7 +15,9 @@ make run          # builds the image, starts Postgres + API on http://localhost:
 make smoke        # runs the end-to-end cURL walkthrough against it
 ```
 
-If port 8080 is taken: `API_PORT=8090 make run` and `API=http://localhost:8090 make smoke`.
+Then open **http://localhost:8080/docs** to try every endpoint in the browser (Swagger UI, "Try it out"). The page is served by the API itself, so it works on any port without CORS; the contract it reads is at `/openapi.yaml`.
+
+If port 8080 is taken: `API_PORT=8090 make run`, then `API=http://localhost:8090 make smoke` and http://localhost:8090/docs.
 
 The API migrates the schema on start-up. Docker Compose also sets `SEED_DEMO_DATA=true`, which loads demo data (never part of the migrations, so a production database never gets it): one dealership (Europe/London, 08:00 to 18:00), 2 bays, 3 technicians and 4 service types:
 

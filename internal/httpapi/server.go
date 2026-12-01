@@ -50,22 +50,42 @@ type Server struct {
 func New(svc BookingService, db Pinger, log *slog.Logger, metrics *Metrics) http.Handler {
 	s := &Server{svc: svc, db: db, log: log, metrics: metrics}
 	mux := http.NewServeMux()
-	// Reference data: what a client needs before it can book.
-	mux.HandleFunc("GET /v1/dealerships", s.dealerships)
-	mux.HandleFunc("GET /v1/service-types", s.serviceTypes)
-	mux.HandleFunc("GET /v1/customers/{id}/vehicles", s.customerVehicles)
-	// Booking.
-	mux.HandleFunc("GET /v1/dealerships/{id}/availability", s.availability)
-	mux.HandleFunc("POST /v1/appointments", s.book)
-	mux.HandleFunc("GET /v1/appointments/{id}", s.get)
-	mux.HandleFunc("POST /v1/appointments/{id}/cancel", s.cancel)
-	// Lists: the service desk's day and the customer's bookings.
-	mux.HandleFunc("GET /v1/dealerships/{id}/appointments", s.daySchedule)
-	mux.HandleFunc("GET /v1/customers/{id}/appointments", s.customerAppointments)
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /readyz", s.ready)
-	mux.Handle("GET /metrics", metrics.Handler())
+	for _, rt := range s.routes() {
+		mux.Handle(rt.pattern, rt.handler)
+	}
 	return s.middleware(s.jsonFallback(mux))
+}
+
+type route struct {
+	pattern string
+	handler http.Handler
+}
+
+// routes lists every endpoint. A test checks each one is in api/openapi.yaml.
+func (s *Server) routes() []route {
+	f := func(pattern string, h http.HandlerFunc) route { return route{pattern, h} }
+	return []route{
+		// Reference data: what a client needs before it can book.
+		f("GET /v1/dealerships", s.dealerships),
+		f("GET /v1/service-types", s.serviceTypes),
+		f("GET /v1/customers/{id}/vehicles", s.customerVehicles),
+		// Booking.
+		f("GET /v1/dealerships/{id}/availability", s.availability),
+		f("POST /v1/appointments", s.book),
+		f("GET /v1/appointments/{id}", s.get),
+		f("POST /v1/appointments/{id}/cancel", s.cancel),
+		// Lists: the service desk's day and the customer's bookings.
+		f("GET /v1/dealerships/{id}/appointments", s.daySchedule),
+		f("GET /v1/customers/{id}/appointments", s.customerAppointments),
+		// Operations.
+		f("GET /healthz", s.health),
+		f("GET /readyz", s.ready),
+		{"GET /metrics", s.metrics.Handler()},
+		// Interactive documentation and the contract it reads.
+		f("GET /docs", s.docs),
+		f("GET /docs/init.js", s.docsInit),
+		f("GET /openapi.yaml", s.openAPI),
+	}
 }
 
 // jsonFallback answers unknown routes (404) and wrong methods (405) with the

@@ -89,6 +89,8 @@ ALTER TABLE appointment ADD CONSTRAINT no_vehicle_overlap
 | `GET /healthz`, `GET /readyz` | Liveness, readiness (DB ping). | 200 | 503 |
 | `GET /metrics` | Prometheus metrics. | 200 | |
 
+The contract is served by the API at `/openapi.yaml` and as interactive documentation at `/docs` (Swagger UI, pinned to one version with Subresource Integrity hashes and a strict Content-Security-Policy; same origin, so no CORS is needed). A test checks every registered route is in the contract. CORS for other origins is not enabled: allowed origins would be configuration in production, never `*`.
+
 Reads use the same indexes as the writes: the customer list uses the unique `(customer_id, idempotency_key)` index, and the day schedule a GiST index on `(dealership_id, slot)` (migration 005). Every list is wrapped in a named field (`{"appointments": [...]}`), never a bare array, so fields can be added later without breaking clients.
 
 Response conventions:
