@@ -6,7 +6,7 @@
 # Requires: curl, jq.
 set -euo pipefail
 
-API=${API:-http://localhost:8080}
+API=${API:-http://localhost:${API_PORT:-8080}}
 # A Monday; London is on GMT in January, so local time == UTC. To run again
 # without resetting the data, pass another Monday: DATE=2030-01-14 make smoke.
 DATE=${DATE:-2030-01-07}

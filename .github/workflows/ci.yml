@@ -42,3 +42,5 @@ jobs:
         run: |
           docker compose up --build -d --wait
           ./scripts/smoke.sh
+      - name: Race demo (20 identical bookings at once, exactly one confirmed)
+        run: ./scripts/race.sh

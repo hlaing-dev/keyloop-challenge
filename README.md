@@ -13,6 +13,7 @@ Prerequisites: Docker (with Compose v2). For the tests: Go 1.26+ (`go` fetches t
 ```bash
 make run          # Postgres + API on http://localhost:8080 (port taken? API_PORT=8090 make run)
 make smoke        # the whole booking journey over HTTP, every status checked (PAUSE=1 to step through)
+make race         # 20 identical bookings at the same moment: exactly one is confirmed
 ```
 
 Then open **http://localhost:8080/docs**: pick any endpoint, press **Try it out**, then **Execute**. Every field is already filled in with the demo data. The page is served by the API itself and calls the address it was opened on; the contract it reads is [`api/openapi.yaml`](api/openapi.yaml), also at `/openapi.yaml`. An editor's OpenAPI preview works too (choose the `http://localhost:{port}` server); local browser tools are allowed by CORS through `CORS_ALLOWED_ORIGINS` in docker-compose (localhost only, never `*`).

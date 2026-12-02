@@ -1,6 +1,6 @@
 TEST_DB_URL ?= postgres://scheduler:scheduler@localhost:5433/scheduler_test?sslmode=disable
 
-.PHONY: run test test-integration cover lint db-up stop smoke
+.PHONY: run test test-integration cover lint db-up stop smoke race
 
 ## run: start Postgres + API in Docker (http://localhost:8080)
 run:
@@ -34,6 +34,10 @@ lint:
 ## smoke: run the cURL walkthrough against a running API
 smoke:
 	./scripts/smoke.sh
+
+## race: 20 identical bookings at the same moment against a running API; exactly one wins
+race:
+	./scripts/race.sh
 
 ## stop: stop containers (keeps the data volume)
 stop:
