@@ -37,6 +37,19 @@ make cover              # coverage with PostgreSQL (currently 91.1% of internal/
 make lint               # go vet + gofmt
 ```
 
+Both test commands print a short report, one line per layer, and finish with the totals (full output in `test-output.log`):
+
+```text
+  PASS  Booking service (book, cancel, availability, replays)            34 passed
+  PASS  Domain rules (opening hours, picking a technician and bay)       29 passed
+  PASS  HTTP API (validation, errors, headers, contract, docs)           46 passed
+  PASS  Real PostgreSQL (constraints, concurrency, races)                28 passed
+
+ALL TESTS PASSED  137 passed, 0 failed
+```
+
+A failing test is listed by name under its layer, followed by its error output. `make test` without PostgreSQL shows the database tests as skipped.
+
 | Layer | Highlights |
 |---|---|
 | Domain (`internal/domain`) | Half-open overlaps; opening hours and the local day across both DST changes and a UTC date boundary; resource picking. |

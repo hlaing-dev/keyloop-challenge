@@ -9,7 +9,7 @@ run:
 
 ## test: unit tests (domain, service, HTTP). No Docker needed.
 test:
-	go test -race ./...
+	./scripts/test-report.sh
 
 ## db-up: start only Postgres and create the test database (ignore "already exists")
 db-up:
@@ -18,7 +18,7 @@ db-up:
 
 ## test-integration: everything, including real-Postgres tests (concurrency, constraints)
 test-integration: db-up
-	TEST_DATABASE_URL="$(TEST_DB_URL)" go test -race -count=1 ./...
+	TEST_DATABASE_URL="$(TEST_DB_URL)" ./scripts/test-report.sh
 
 ## cover: coverage across all packages, with Postgres
 cover: db-up

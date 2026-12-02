@@ -35,7 +35,7 @@ jobs:
       - name: Test (unit + PostgreSQL integration, race detector)
         env:
           TEST_DATABASE_URL: postgres://scheduler:scheduler@localhost:5432/scheduler_test?sslmode=disable
-        run: go test -race -count=1 ./...
+        run: ./scripts/test-report.sh
       - name: Vulnerability scan (SCA)
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: End-to-end walkthrough (Docker Compose stack + scripts/smoke.sh, every status checked)
