@@ -1,6 +1,6 @@
 TEST_DB_URL ?= postgres://scheduler:scheduler@localhost:5433/scheduler_test?sslmode=disable
 
-.PHONY: run test test-integration cover lint db-up stop smoke race
+.PHONY: run test test-integration cover lint db-up stop smoke race race-car race-capacity race-retry
 
 ## run: start Postgres + API in Docker (http://localhost:8080)
 run:
@@ -35,9 +35,21 @@ lint:
 smoke:
 	./scripts/smoke.sh
 
-## race: 20 identical bookings at the same moment against a running API; exactly one wins
+## race: all three race scenarios against the running stack (each also below)
 race:
 	./scripts/race.sh
+
+## race-car: the same car 20 times at once; exactly one is booked
+race-car:
+	SCENARIO=car ./scripts/race.sh
+
+## race-capacity: 10 cars at once for 3 technicians and 3 bays; exactly 3 are booked
+race-capacity:
+	SCENARIO=capacity ./scripts/race.sh
+
+## race-retry: one booking sent 20 times at once with the same Idempotency-Key; one booking
+race-retry:
+	SCENARIO=retry ./scripts/race.sh
 
 ## stop: stop containers (keeps the data volume)
 stop:

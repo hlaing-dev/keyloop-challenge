@@ -13,7 +13,7 @@ Prerequisites: Docker (with Compose v2). For the tests: Go 1.26+ (`go` fetches t
 ```bash
 make run          # Postgres + API on http://localhost:8080 (port taken? API_PORT=8090 make run)
 make smoke        # the whole booking journey over HTTP, every status checked (PAUSE=1 to step through)
-make race         # bookings sent at the same moment: same car 20 times (1 wins); 10 cars for 3 free places (3 win)
+make race         # three races, requests sent at the same moment (or one: race-car, race-capacity, race-retry)
 ```
 
 Then open **http://localhost:8080/docs**: pick any endpoint, press **Try it out**, then **Execute**. Every field is already filled in with the demo data. The page is served by the API itself and calls the address it was opened on; the contract it reads is [`api/openapi.yaml`](api/openapi.yaml), also at `/openapi.yaml`. An editor's OpenAPI preview works too (choose the `http://localhost:{port}` server); local browser tools are allowed by CORS through `CORS_ALLOWED_ORIGINS` in docker-compose (localhost only, never `*`).
@@ -27,7 +27,15 @@ Then open **http://localhost:8080/docs**: pick any endpoint, press **Try it out*
 | Chloe | ev | | EV battery health check | 90 min | ev |
 | | | | Tyre replacement | 45 min | tyres |
 
-`make race` lists every request with its answer, then asks the API what was stored and fails unless it is exactly right (CI runs it on every push). It books Wednesday 2030-01-09; rerun with `DATE=2030-01-16 make race`.
+`make race` runs three races, one per safety layer. Each lists every request with its answer, then prints the rows straight from the PostgreSQL `appointment` table and fails unless they are exactly right (CI runs all three on every push):
+
+| Command | Sent at the same moment | Must end with |
+|---|---|---|
+| `make race-car` | the same car, 20 times | 1 booked, 19 `vehicle_already_booked`, 1 row |
+| `make race-capacity` | 10 fleet cars, Manchester (3 technicians, 3 bays) | 3 booked with 3 different technicians and bays, 7 `no_capacity`, 3 rows |
+| `make race-retry` | the same booking 20 times, one `Idempotency-Key` | 1 new + 19 replays, all the same appointment ID, 1 row |
+
+They book Wednesday 2030-01-09; rerun with `DATE=2030-01-16 make race`.
 
 The walkthrough books on Monday 2030-01-07. To run it again without resetting the data, pass another Monday (`DATE=2030-01-14 make smoke`), or reset with `docker compose down -v`.
 
