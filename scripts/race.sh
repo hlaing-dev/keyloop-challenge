@@ -9,7 +9,7 @@
 # Requires: curl, jq.
 set -euo pipefail
 
-API=${API:-http://localhost:${API_PORT:-8080}}
+source "$(dirname "$0")/api-url.sh"
 DATE=${DATE:-2030-01-09}
 N=${N:-20}
 DEALER=d1000000-0000-0000-0000-000000000001
