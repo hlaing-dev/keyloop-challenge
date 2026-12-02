@@ -12,7 +12,10 @@ if [ -z "${API:-}" ]; then
     API=http://localhost:8080
   fi
 fi
-if ! curl -s --max-time 3 "$API/openapi.yaml" | grep -q "title: Unified Service Scheduler"; then
+# Read the whole answer first: "curl | grep -q" can fail under pipefail when
+# grep stops early and curl gets a broken pipe.
+contract=$(curl -s --max-time 3 "$API/openapi.yaml" || true)
+if [[ $contract != *"title: Unified Service Scheduler"* ]]; then
   printf '\033[31mThe scheduler API is not answering at %s.\033[0m\n' "$API" >&2
   printf 'Start it first, from the project folder: API_PORT=8090 make run\n' >&2
   exit 1
