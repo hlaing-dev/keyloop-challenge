@@ -13,12 +13,12 @@ Prerequisites: Docker (with Compose v2). For the tests: Go 1.26+ (`go` fetches t
 ```bash
 make run          # Postgres + API on http://localhost:8080 (port taken? API_PORT=8090 make run)
 make smoke        # the whole booking journey over HTTP, every status checked (PAUSE=1 to step through)
-make race         # 20 identical bookings at the same moment: exactly one is confirmed
+make race         # bookings sent at the same moment: same car 20 times (1 wins); 10 cars for 3 free places (3 win)
 ```
 
 Then open **http://localhost:8080/docs**: pick any endpoint, press **Try it out**, then **Execute**. Every field is already filled in with the demo data. The page is served by the API itself and calls the address it was opened on; the contract it reads is [`api/openapi.yaml`](api/openapi.yaml), also at `/openapi.yaml`. An editor's OpenAPI preview works too (choose the `http://localhost:{port}` server); local browser tools are allowed by CORS through `CORS_ALLOWED_ORIGINS` in docker-compose (localhost only, never `*`).
 
-**Demo data.** The API migrates the schema on start-up; docker-compose also sets `SEED_DEMO_DATA=true`, which loads demo data (never part of the migrations, so a production database never gets it): one dealership in Bristol (Europe/London, 08:00 to 18:00), 2 bays, 3 technicians, 4 service types, 2 customers with one car each (Jane: Volkswagen Golf; Tom: Toyota Corolla), and one appointment with a fixed ID (`0a000000-…-0001`, Jane, Tuesday 22 Jan 2030) so reading and cancelling work from `/docs` without typing.
+**Demo data.** The API migrates the schema on start-up; docker-compose also sets `SEED_DEMO_DATA=true`, which loads demo data (never part of the migrations, so a production database never gets it): one dealership in Bristol (Europe/London, 08:00 to 18:00), 2 bays, 3 technicians, 4 service types, 2 customers with one car each (Jane: Volkswagen Golf; Tom: Toyota Corolla), and one appointment with a fixed ID (`0a000000-…-0001`, Jane, Tuesday 22 Jan 2030) so reading and cancelling work from `/docs` without typing. A second dealership, Manchester, exists for `make race`: 3 bays, 3 technicians who can all do an oil change (Dan, Eva, Finn), and a fleet customer, Northwind Leasing, with 10 cars.
 
 | Technician | Skills | | Service type | Duration | Needs |
 |---|---|---|---|---|---|
@@ -26,6 +26,8 @@ Then open **http://localhost:8080/docs**: pick any endpoint, press **Try it out*
 | Ben | general, ev | | Annual service | 120 min | general |
 | Chloe | ev | | EV battery health check | 90 min | ev |
 | | | | Tyre replacement | 45 min | tyres |
+
+`make race` lists every request with its answer, then asks the API what was stored and fails unless it is exactly right (CI runs it on every push). It books Wednesday 2030-01-09; rerun with `DATE=2030-01-16 make race`.
 
 The walkthrough books on Monday 2030-01-07. To run it again without resetting the data, pass another Monday (`DATE=2030-01-14 make smoke`), or reset with `docker compose down -v`.
 

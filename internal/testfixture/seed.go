@@ -1,5 +1,6 @@
 // Package testfixture holds the demo data IDs and Memory(), an in-memory
-// store loaded with the same rows as migrations/demo/seed.sql, so unit tests
+// store loaded with the Bristol rows of migrations/demo/seed.sql (the
+// Manchester fleet rows there exist only for the make race demo), so unit tests
 // and the real database share one fixture. Only test files import it.
 package testfixture
 
